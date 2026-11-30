@@ -10,6 +10,14 @@ version, so write the section before tagging.
 
 ## [Unreleased]
 
+### Changed
+
+- The documentation. Getting started is now a guide of its own (`docs/getting-started.md`) that
+  goes from nothing to a first job, with a check after every step: preparing the worker, ssh,
+  both installs, connecting to Claude Code, a read job, then a write job and its fetch. The
+  reference that filled the README moved into `docs/`: tools and models, jobs, configuration,
+  troubleshooting, development. The README keeps a quick start and an index.
+
 ## [0.3.2] - 2026-11-30
 
 ### Added
