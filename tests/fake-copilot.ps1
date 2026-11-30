@@ -70,14 +70,17 @@ elseif ($brief -match 'FAKE:args') {
 }
 elseif ($brief -match 'FAKE:env') {
   $names = @([Environment]::GetEnvironmentVariables().Keys | Where-Object {
-      $_ -like '*TOKEN*' -or $_ -like '*CRED*' -or $_ -like 'ConnectionStrings*' -or $_ -like 'JF_*' -or $_ -like 'NODE_*' -or $_ -like 'ROVO*'
+      $_ -like '*TOKEN*' -or $_ -like '*CRED*' -or $_ -like 'ConnectionStrings*' -or $_ -like 'JF_*' -or $_ -like 'NODE_*' -or $_ -like 'ROVO*' -or $_ -like '*_PASS'
     } | Sort-Object)
   git push origin HEAD:refs/heads/rtfx-probe *> $null
   $pushExit = $LASTEXITCODE
-  # The package feed credentials: which sources got them, and whether each is the kept user and password. Never the values.
+  # The package feed credentials: which sources got them, and a hash of what each was given. Never the values.
   $feeds = @([Environment]::GetEnvironmentVariables().Keys | Where-Object { $_ -like 'NuGetPackageSourceCredentials_*' } | Sort-Object)
-  $feedsOk = $feeds.Count -gt 0 -and -not ($feeds | Where-Object { [Environment]::GetEnvironmentVariable($_) -cne "Username=$env:JF_USER;Password=$env:JF_PASS" })
-  $content = "VISIBLE: $($names -join ',')`nPUSH_EXIT: $pushExit`nFEEDS: $(($feeds -replace '^NuGetPackageSourceCredentials_', '') -join ',')`nFEEDS_OK: $feedsOk"
+  $hashes = foreach ($feed in $feeds) {
+    $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes([Environment]::GetEnvironmentVariable($feed))))
+    "$($feed -replace '^NuGetPackageSourceCredentials_', '')=$hash"
+  }
+  $content = "VISIBLE: $($names -join ',')`nPUSH_EXIT: $pushExit`nFEEDS: $(($feeds -replace '^NuGetPackageSourceCredentials_', '') -join ',')`nFEED_HASHES: $($hashes -join ';')"
 }
 elseif ($brief -match 'FAKE:(write|worksleep)') {
   $ticket = if ($prompt -match "starts with '([A-Z0-9-]+): '") { "$($Matches[1]): " } else { '' }

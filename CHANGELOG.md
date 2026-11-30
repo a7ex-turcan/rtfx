@@ -10,6 +10,26 @@ version, so write the section before tagging.
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-11-30
+
+### Added
+
+- Feed credentials per source. `feedAccounts` in the runner's `config.json` lists the feeds that
+  another account reads, each as `{ "match", "userVar", "passVar" }`: a source whose URL matches
+  `match` gets the user and password in those variables, and a source that matches none gets
+  `feedUserVar` and `feedPassVar` as before. One account often cannot read every repository on a
+  feed host, and NuGet takes credentials from the environment ahead of any other, so handing the
+  same pair to every source left some of them refused.
+- The worker's log says which variable each source's user came from.
+
+### Changed
+
+- A worker reads the feed users and passwords before it strips its environment. The variables
+  that hold them no longer have to be in `keepEnv`, and a job is given credentials only for the
+  sources its own repository names.
+- A feed account whose variables are missing, or hold a semicolon, costs its own sources only. It
+  used to leave every private source without credentials.
+
 ## [0.3.1] - 2026-11-27
 
 The first tagged release, and the first under the MIT license.
@@ -103,5 +123,6 @@ The first tagged release, and the first under the MIT license.
 - Cancel markers, timeouts, a credit cap per job, a heartbeat and a janitor.
 - `tests/smoke.ps1`: a real runner against a stand-in for Copilot.
 
-[Unreleased]: https://github.com/a7ex-turcan/rtfx/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/a7ex-turcan/rtfx/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/a7ex-turcan/rtfx/releases/tag/v0.3.2
 [0.3.1]: https://github.com/a7ex-turcan/rtfx/releases/tag/v0.3.1

@@ -3,7 +3,7 @@
 # versions make reading an absent key an error.
 Set-StrictMode -Version 1.0
 
-$RtfxVersion = '0.3.1'
+$RtfxVersion = '0.3.2'
 $RtfxTerminalStates = @('done', 'failed', 'cancelled', 'timeout')
 $RtfxIdPattern = '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'
 $RtfxEfforts = @('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
@@ -30,11 +30,15 @@ function Get-RtfxConfig([string]$Root) {
     # Names that survive the strip even though a pattern below matches them: the read-only package
     # feeds that builds need, and the CA settings that TLS interception on the box requires.
     keepEnv           = @('JF_USER', 'JF_PASS', 'NPM_TOKEN', 'NODE_EXTRA_CA_CERTS', 'NODE_USE_SYSTEM_CA')
-    # The private package feeds: a NuGet source whose host matches one of these gets the kept feed
-    # user and password, handed to NuGet the one way it reads them from the environment.
+    # The private package feeds: a NuGet source whose host matches one of these gets a feed user and
+    # password, handed to NuGet the one way it reads them from the environment.
     feedHosts         = @('*.jfrog.io')
     feedUserVar       = 'JF_USER'
     feedPassVar       = 'JF_PASS'
+    # Feeds that another account reads: entries of { match; userVar; passVar }. A source whose URL
+    # matches 'match' (wildcards) gets the user and password in those variables. The first match
+    # wins, and a source that matches none gets feedUserVar and feedPassVar.
+    feedAccounts      = @()
     # Wildcards, matched case-insensitively against every variable name in the worker's environment.
     stripEnv          = @('*TOKEN*', '*SECRET*', '*PASSWORD*', '*PASSWD*', '*CRED*', '*_PAT', '*_PASS',
                           '*APIKEY*', '*API_KEY*', 'ConnectionStrings__*', 'ROVO_MCP_BASIC', 'RTFQ_*')
@@ -81,6 +85,15 @@ function Get-RtfxConfig([string]$Root) {
     foreach ($key in @($overrides.Keys)) {
       if (-not $config.ContainsKey($key)) { throw "config.json: unknown setting '$key'" }
       $config[$key] = $overrides[$key]
+    }
+  }
+  foreach ($account in @($config.feedAccounts)) {
+    if ($account -isnot [Collections.IDictionary]) { throw 'config.json: every entry of feedAccounts must be an object with match, userVar and passVar' }
+    foreach ($key in @($account.Keys)) {
+      if ($key -notin @('match', 'userVar', 'passVar')) { throw "config.json: feedAccounts: unknown setting '$key'" }
+    }
+    foreach ($key in @('match', 'userVar', 'passVar')) {
+      if ($account[$key] -isnot [string] -or -not $account[$key]) { throw "config.json: feedAccounts: every entry needs '$key', a string that is not empty" }
     }
   }
   return $config
@@ -367,46 +380,77 @@ function Hide-WorktreePaths([string]$Worktree, [string[]]$Paths) {
 # ---------- package feeds ----------
 
 # A repository's Nuget.config names its private feeds but carries no credentials, and NuGet does not
-# read the feed user and password from the variables builds are given. It does read
+# read a feed user and password from the variables builds are given. It does read
 # NuGetPackageSourceCredentials_<source name>. So for every source in the repository's config whose
 # host is one of the private feeds, that variable is set in this process, for the job to inherit.
 # The values exist in the environment only: nothing here writes or logs them.
-# Returns @{ sources = names given credentials; warnings = what could not be done }.
-function Set-NuGetFeedCredentials([string]$Worktree, [hashtable]$Config) {
-  $found = @{ sources = @(); warnings = @() }
+
+# The accounts a source can be given, in the order they are tried: the ones in feedAccounts, then
+# the default one, which matches every source. Each carries its user and password as read from this
+# process's environment now. A worker calls this before the strip, so the variables that hold them
+# need not survive it, and a job sees only the credentials of the sources its repository names.
+function Get-FeedAccounts([hashtable]$Config) {
+  $accounts = @()
+  foreach ($entry in @($Config.feedAccounts) + @(@{ match = '*'; userVar = $Config.feedUserVar; passVar = $Config.feedPassVar })) {
+    $accounts += @{
+      match   = [string]$entry.match
+      userVar = [string]$entry.userVar
+      passVar = [string]$entry.passVar
+      user    = [Environment]::GetEnvironmentVariable([string]$entry.userVar)
+      pass    = [Environment]::GetEnvironmentVariable([string]$entry.passVar)
+    }
+  }
+  return $accounts
+}
+
+# Returns @{ sources = names given credentials; accounts = source name to the variable its user came
+# from; warnings = what could not be done }. Without $Accounts it reads them from the environment.
+function Set-NuGetFeedCredentials([string]$Worktree, [hashtable]$Config, $Accounts = $null) {
+  $found = @{ sources = @(); accounts = [ordered]@{}; warnings = @() }
   $listed = Invoke-Git @('-C', $Worktree, '-c', 'core.quotePath=false', 'ls-files', '--', ':(icase,glob)**/nuget.config')
   $files = @($listed.output -split "`n" | ForEach-Object { $_.TrimEnd("`r") } | Where-Object { $_ })
   if (-not $files) { return $found }
-  $user = [Environment]::GetEnvironmentVariable([string]$Config.feedUserVar)
-  $pass = [Environment]::GetEnvironmentVariable([string]$Config.feedPassVar)
+  $Accounts = @(if ($null -eq $Accounts) { Get-FeedAccounts $Config } else { $Accounts })
   $names = [Collections.Generic.List[string]]::new()
+  $accountOf = @{}
   foreach ($file in $files) {
     try { $document = [xml](Get-Content -LiteralPath (Join-Path $Worktree $file) -Raw) }
     catch { $found.warnings += "cannot read $file to find its private package feeds: $($_.Exception.Message)"; continue }
     foreach ($source in @($document.SelectNodes('/configuration/packageSources/add'))) {
       $name = [string]$source.GetAttribute('key')
+      $url = [string]$source.GetAttribute('value')
       $hostName = $null
-      try { $hostName = ([Uri][string]$source.GetAttribute('value')).Host } catch { }
+      try { $hostName = ([Uri]$url).Host } catch { }
       if (-not $name -or -not $hostName -or $name -in $names) { continue }
       if (-not (@($Config.feedHosts) | Where-Object { $hostName -like $_ })) { continue }
+      $account = $Accounts | Where-Object { $url -like $_.match } | Select-Object -First 1
+      if (-not $account) { continue }
       $names.Add($name)
+      $accountOf[$name] = $account
     }
   }
-  if ($names.Count -eq 0) { return $found }
-  if (-not $user -or -not $pass) {
-    $found.warnings += "the private package feeds ($($names -join ', ')) need $($Config.feedUserVar) and $($Config.feedPassVar), which the runner's environment does not have; restore will be refused by them"
-    return $found
-  }
-  if ($user.Contains(';') -or $pass.Contains(';')) {
-    $found.warnings += "the feed user or password contains a semicolon, which the NuGet credential variable cannot carry; no credentials were supplied for $($names -join ', ')"
-    return $found
+  # An account that cannot be used costs its own sources only, and is reported once.
+  foreach ($account in $Accounts) {
+    $its = @($names | Where-Object { [object]::ReferenceEquals($accountOf[$_], $account) })
+    if (-not $its) { continue }
+    if (-not $account.user -or -not $account.pass) {
+      $account.unusable = $true
+      $found.warnings += "the private package feeds ($($its -join ', ')) need $($account.userVar) and $($account.passVar), which the runner's environment does not have; restore will be refused by them"
+    }
+    elseif ($account.user.Contains(';') -or $account.pass.Contains(';')) {
+      $account.unusable = $true
+      $found.warnings += "the feed user or password in $($account.userVar) and $($account.passVar) contains a semicolon, which the NuGet credential variable cannot carry; no credentials were supplied for $($its -join ', ')"
+    }
   }
   foreach ($name in $names) {
+    $account = $accountOf[$name]
+    if ($account.unusable) { continue }
     # A variable name cannot hold an equals sign or a control character. The source keeps its name:
     # renaming it is the repository's business, so such a source goes without and is reported.
     if ($name -match '[=\p{Cc}]') { $found.warnings += "the package source '$name' has a name no environment variable can carry, so it was given no credentials"; continue }
-    [Environment]::SetEnvironmentVariable("NuGetPackageSourceCredentials_$name", "Username=$user;Password=$pass")
+    [Environment]::SetEnvironmentVariable("NuGetPackageSourceCredentials_$name", "Username=$($account.user);Password=$($account.pass)")
     $found.sources += $name
+    $found.accounts[$name] = $account.userVar
   }
   return $found
 }

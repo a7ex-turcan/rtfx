@@ -41,6 +41,8 @@ try {
   $job = Read-Job $JobDir $config
   $write = $job.mode -eq 'write'
 
+  # Read before the strip: the variables that hold the feed users and passwords need not survive it.
+  $feedAccounts = @(Get-FeedAccounts $config)
   $extra.envStripped = @(Remove-SecretEnvironment $config)
   $env:GIT_TERMINAL_PROMPT = '0'
   [void](Add-UserToolPaths)
@@ -80,10 +82,11 @@ try {
     Add-LogLine $log "worktree at $worktree on $startName ($($head.output))"
   }
 
-  $feeds = Set-NuGetFeedCredentials $worktree $config
+  $feeds = Set-NuGetFeedCredentials $worktree $config $feedAccounts
+  $feedAccounts = $null
   $extra.feedSources = @($feeds.sources)
   $extra.warnings += @($feeds.warnings)
-  Add-LogLine $log "package feeds given credentials: $(@($feeds.sources) -join ', ')"
+  Add-LogLine $log "package feeds given credentials: $(@($feeds.sources | ForEach-Object { "$_ (from $($feeds.accounts[$_]))" }) -join ', ')"
 
   # The MCP servers are named before their config files go out of sight.
   $extra.mcpDisabled = @(Get-McpServerNames $worktree)

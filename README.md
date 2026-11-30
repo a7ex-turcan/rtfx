@@ -52,8 +52,8 @@ From a [release](https://github.com/a7ex-turcan/rtfx/releases), with `gh` or the
 
 ```powershell
 gh release download --repo a7ex-turcan/rtfx --pattern 'rtfx-runner-*'
-(Get-FileHash rtfx-runner-0.3.1.zip -Algorithm SHA256).Hash    # compare with the .sha256 file
-Expand-Archive rtfx-runner-0.3.1.zip -DestinationPath C:\rtfx -Force
+(Get-FileHash rtfx-runner-0.3.2.zip -Algorithm SHA256).Hash    # compare with the .sha256 file
+Expand-Archive rtfx-runner-0.3.2.zip -DestinationPath C:\rtfx -Force
 ```
 
 or from source, on the machine that has the clone:
@@ -90,7 +90,7 @@ From a release:
 
 ```powershell
 gh release download --repo a7ex-turcan/rtfx --pattern 'rtfx-server-*'
-Expand-Archive rtfx-server-0.3.1-win-x64.zip -DestinationPath C:\Tools\rtfx -Force
+Expand-Archive rtfx-server-0.3.2-win-x64.zip -DestinationPath C:\Tools\rtfx -Force
 C:\Tools\rtfx\rtfx.exe version
 ```
 
@@ -137,7 +137,7 @@ or follow what happens tool by tool:
 
 ```text
 status()
-  -> the runner is running, version 0.3.1, 0 jobs
+  -> the runner is running, version 0.3.2, 0 jobs
 
 delegate(repo: "my-repo", ticket: "ABC-123",
          task: "Add unit tests for ColumnMapping.Create. Done means: dotnet test passes ...")
@@ -216,8 +216,9 @@ the task after a change (`install-task.ps1`).
 | `stripEnv` | `*TOKEN*`, `*SECRET*`, `*PASSWORD*`, `*PASSWD*`, `*CRED*`, `*_PAT`, `*_PASS`, `*APIKEY*`, `*API_KEY*`, `ConnectionStrings__*`, `ROVO_MCP_BASIC`, `RTFQ_*` | variable names removed from every job's environment; wildcards, case-insensitive |
 | `keepEnv` | `JF_USER`, `JF_PASS`, `NPM_TOKEN`, `NODE_EXTRA_CA_CERTS`, `NODE_USE_SYSTEM_CA` | names that survive the strip: the read-only package feeds and the CA settings builds need |
 | `feedHosts` | `*.jfrog.io` | hosts of private NuGet feeds; a source in the repository's `Nuget.config` on one of them is given credentials |
-| `feedUserVar` | `JF_USER` | the variable holding the feed user; it must also be in `keepEnv` |
-| `feedPassVar` | `JF_PASS` | the variable holding the feed password or token; it must also be in `keepEnv` |
+| `feedUserVar` | `JF_USER` | the variable holding the feed user |
+| `feedPassVar` | `JF_PASS` | the variable holding the feed password or token |
+| `feedAccounts` | none | feeds that another account reads: a list of `{ "match", "userVar", "passVar" }`; a source whose URL matches `match` (wildcards) gets the user and password in those variables, the first match wins, and a source that matches none gets `feedUserVar` and `feedPassVar` |
 | `denyTools` | `git push`, `remote`, `config`, `worktree`, `stash`, `rebase`, `filter-branch`, `update-ref`, `reflog`, `gc`, `submodule`; `gh`, `bb`; `curl`, `wget`, `Invoke-RestMethod`, `Invoke-WebRequest`; `ssh`, `scp`, `sftp`; `docker`, `podman`; package publishing; scheduled tasks | Copilot deny rules for every job, as `shell(...)` rules; the exact list is in `runner\lib.ps1` |
 | `hidePaths` | `.claude/skills`, `.claude/commands`, `.claude/agents`, `.claude/settings.json`, `.claude/settings.local.json`, `.mcp.json`, `.github/mcp.json`, `.github/skills`, `.github/agents`, `.github/hooks`, `.github/copilot`, `.agents` | tracked files no job sees |
 | `readAllowTools` | git inspection (`log`, `diff`, `show`, `status`, `blame`, `grep`, `ls-files`, `rev-parse`, `describe`, `merge-base`); file reading and listing; `dotnet build`, `test`, `restore`; `pnpm install`, `test`, `run`; `node`, `python`, `pytest`, `uv` | what a read job may run with nobody there to approve it; the exact list is in `runner\lib.ps1` |
@@ -225,6 +226,20 @@ the task after a change (`install-task.ps1`).
 Private NuGet feeds need two user-level environment variables on the worker, named by
 `feedUserVar` and `feedPassVar`. The runner reads them from its own environment, so restart the
 task after setting them. The account needs read access to every repository the sources name.
+
+Where no single account reads every feed, name the others in `feedAccounts`, each with the
+variables that hold its user and password and a pattern for the source URLs it is for:
+
+```json
+{
+  "feedAccounts": [
+    { "match": "*/api/nuget/v3/team-feed/*", "userVar": "TEAM_FEED_USER", "passVar": "TEAM_FEED_PASS" }
+  ]
+}
+```
+
+A worker reads all of these before it strips its environment, so none of them has to be in
+`keepEnv`, and a job is given credentials only for the sources its own repository names.
 
 ## Tools
 
@@ -352,9 +367,10 @@ under another identity, a Co-authored-by trailer, an em dash in a message.
   names removed are logged, never the values.
 - The exception to the strip is NuGet: for each source in the repository's `Nuget.config` whose
   host is a private feed (`feedHosts`) the worker sets `NuGetPackageSourceCredentials_<source name>`
-  from the kept feed user and password, because that is the only place NuGet reads them from the
-  environment. They exist in the job's environment only; `result.json` names the sources under
-  `feedSources`.
+  from the feed user and password for that source (`feedAccounts`, else `feedUserVar` and
+  `feedPassVar`), because that is the only place NuGet reads them from the environment. They exist
+  in the job's environment only; `result.json` names the sources under `feedSources`, and the
+  worker's log says which variable each source's user came from.
 - No MCP server runs: the ones the user and the repository configure are switched off by name, and
   their tools denied.
 - It does not see the repository's skills, commands, agents, hooks and settings for coding agents,
@@ -420,7 +436,7 @@ can hold request headers. The client asks for a refresh when the list is more th
 | A write job is refused: "no checkout ... to take the commit identity from" | The local checkout `<RTFX_LOCAL_REPOS>\<repo>` is missing, or has no `user.name` and `user.email` in its git config. |
 | `done`, but `nearCreditCap` | The job hit its cap and may have stopped early. Raise `max_credits` or split the brief. |
 | A read job reports "Permission denied because no interactive user response was available" | Copilot wanted an approval. The command is not on the allow list (add it with `allow_tools`), or it redirects output (`2>&1`, `> file`), which read mode always refuses. |
-| `dotnet restore` gets 401 or 403 from a private feed | 401: the feed variables are missing on the worker or the task was not restarted since they were set. 403: the account has no read access to that feed repository. `result.json` lists the sources that were given credentials under `feedSources`. |
+| `dotnet restore` gets 401 or 403 from a private feed | 401: the feed variables are missing on the worker or the task was not restarted since they were set. 403: the account has no read access to that feed repository; if another account has, name it in `feedAccounts`. `result.json` lists the sources that were given credentials under `feedSources`, and the worker's log (`logs`) says which variable each one's user came from. |
 | `fetch` refuses the branch name | It exists locally and the job's branch does not continue it. Pass another `branch`. |
 | `fetch` says the base commit is missing | The local checkout is behind the worker's. `git fetch` in it and try again. |
 | No heartbeat after a change to `config.json` | A misspelt setting name stops the runner as it starts. Run `pwsh -NoProfile -File <root>\runner.ps1` by hand to see `config.json: unknown setting '...'`, fix it, and run `install-task.ps1` again. |

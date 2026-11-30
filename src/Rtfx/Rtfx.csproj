@@ -7,7 +7,7 @@
     <AssemblyName>rtfx</AssemblyName>
 
     <!-- One version for the server and the runner (runner/lib.ps1). build/version.ps1 fails when they differ. -->
-    <Version>0.3.1</Version>
+    <Version>0.3.2</Version>
     <Product>rtfx</Product>
     <Description>Hands coding jobs from Claude Code to GitHub Copilot CLI on another machine.</Description>
   </PropertyGroup>

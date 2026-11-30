@@ -61,7 +61,10 @@ function Start-Runner {
     -ArgumentList "-NoProfile -File `"$runnerDir\runner.ps1`" -Root `"$root`""
 }
 
-$secretNames = @('BB_TOKEN', 'SONAR_TOKEN', 'JIRA_CRED', 'ConnectionStrings__Smoke', 'ROVO_MCP_BASIC', 'RTFQ_SERVER', 'JF_USER', 'JF_PASS', 'NPM_TOKEN', 'NODE_USE_SYSTEM_CA')
+function Hash([string]$Text) { [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Text))) }
+
+$secretNames = @('BB_TOKEN', 'SONAR_TOKEN', 'JIRA_CRED', 'ConnectionStrings__Smoke', 'ROVO_MCP_BASIC', 'RTFQ_SERVER', 'JF_USER', 'JF_PASS', 'NPM_TOKEN', 'NODE_USE_SYSTEM_CA',
+  'TEAM_FEED_USER', 'TEAM_FEED_PASS')
 $runner = $null
 try {
   New-Item -ItemType Directory -Force $root, $repos, (Split-Path $remote) | Out-Null
@@ -76,7 +79,8 @@ try {
   Set-Content -LiteralPath (Join-Path $demo '.claude\skills\demo\SKILL.md') -Value 'a skill for another agent'
   Set-Content -LiteralPath (Join-Path $demo '.claude\settings.json') -Value '{ "hooks": {} }'
   Set-Content -LiteralPath (Join-Path $demo '.claude\rules\style.md') -Value 'a convention of this repository'
-  # Package sources: a public one, and two on a private feed host, which a job must be given credentials for.
+  # Package sources: a public one, and three on a private feed host, which a job must be given
+  # credentials for. The last is a feed that another account reads.
   Set-Content -LiteralPath (Join-Path $demo 'Nuget.config') -Value @'
 <?xml version="1.0" encoding="utf-8"?>
 <configuration>
@@ -84,6 +88,7 @@ try {
     <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
     <add key="PRIVATE" value="https://example.jfrog.io/artifactory/api/nuget/v3/a/index.json" />
     <add key="Other Feed" value="https://feeds.example.jfrog.io/artifactory/api/nuget/v3/b/index.json" />
+    <add key="TEAM" value="https://example.jfrog.io/artifactory/api/nuget/v3/team-feed/index.json" />
   </packageSources>
 </configuration>
 '@
@@ -92,13 +97,17 @@ try {
   git -C $demo remote add origin $remote
   git -C $demo push --quiet -u origin main 2>$null
 
-  @{ reposRoot = $repos; copilot = (Join-Path $PSScriptRoot 'fake-copilot.ps1'); pollSeconds = 1; maxConcurrent = 2; janitorMinutes = 0.05 } |
-    ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'config.json')
+  @{ reposRoot = $repos; copilot = (Join-Path $PSScriptRoot 'fake-copilot.ps1'); pollSeconds = 1; maxConcurrent = 2; janitorMinutes = 0.05
+     feedAccounts = @(@{ match = '*/team-feed/*'; userVar = 'TEAM_FEED_USER'; passVar = 'TEAM_FEED_PASS' }) } |
+    ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $root 'config.json')
 
   foreach ($name in $secretNames) { [Environment]::SetEnvironmentVariable($name, 'smoke-value') }
-  # A value of its own, so that anything that wrote it down can be found afterwards.
+  # Values of their own, so that anything that wrote one down can be found afterwards.
   $feedPassword = 'smoke-feed-pass-7391'
   $env:JF_PASS = $feedPassword
+  $teamPassword = 'smoke-team-pass-5528'
+  $env:TEAM_FEED_USER = 'team-user'
+  $env:TEAM_FEED_PASS = $teamPassword
   # A Copilot home of our own, so the test never reads the real user's MCP configuration.
   $env:COPILOT_HOME = Join-Path $work 'copilot-home'
   New-Item -ItemType Directory -Force $env:COPILOT_HOME | Out-Null
@@ -125,7 +134,7 @@ try {
   Check 'result carries the model' ($result.model -eq 'fake-model') "$($result.model)"
   Check 'worktree removed after a read job' (-not (Test-Path -LiteralPath (Join-Path $root 'wt\read1')))
   Check 'git no longer lists the worktree' (@(git -C $demo worktree list).Count -eq 1)
-  Check 'result names the stripped variables' ('BB_TOKEN' -in $result.envStripped -and 'RTFQ_SERVER' -in $result.envStripped -and 'JF_USER' -notin $result.envStripped) ($result.envStripped -join ',')
+  Check 'result names the stripped variables' ('BB_TOKEN' -in $result.envStripped -and 'RTFQ_SERVER' -in $result.envStripped -and 'TEAM_FEED_PASS' -in $result.envStripped -and 'JF_USER' -notin $result.envStripped) ($result.envStripped -join ',')
 
   Check 'a job records that its push guard held' ($result.guards.pushBlocked -eq $true) ($result.guards | ConvertTo-Json -Compress)
   # The same check without the guards in place: here a dry-run push to the demo remote goes through.
@@ -137,7 +146,7 @@ try {
   [void](Wait-State 'env1' @('done', 'failed', 'cancelled', 'timeout'))
   $message = [string](Result 'env1').finalMessage
   $visible = @((($message -split "`n")[0] -replace '^VISIBLE: ', '') -split ',')
-  foreach ($name in @('BB_TOKEN', 'SONAR_TOKEN', 'JIRA_CRED', 'ConnectionStrings__Smoke', 'ROVO_MCP_BASIC')) {
+  foreach ($name in @('BB_TOKEN', 'SONAR_TOKEN', 'JIRA_CRED', 'ConnectionStrings__Smoke', 'ROVO_MCP_BASIC', 'TEAM_FEED_PASS')) {
     Check "job cannot see $name" ($name -notin $visible) $message
   }
   $kept = @('JF_USER', 'JF_PASS', 'NPM_TOKEN', 'NODE_USE_SYSTEM_CA', 'NODE_EXTRA_CA_CERTS')
@@ -151,17 +160,30 @@ try {
 
   # --- package feed credentials
   $feedResult = Result 'env1'
-  Check 'the private package sources get the feed credentials, the public one does not' ($message -like '*FEEDS: Other Feed,PRIVATE*' -and $message -like '*FEEDS_OK: True*') $message
-  Check 'the result names the sources, not the credentials' ((@($feedResult.feedSources) -join ',') -eq 'PRIVATE,Other Feed' -and ($feedResult | ConvertTo-Json -Depth 6) -notlike "*$feedPassword*") (@($feedResult.feedSources) -join ',')
+  $usual = Hash "Username=smoke-value;Password=$feedPassword"
+  $team = Hash "Username=team-user;Password=$teamPassword"
+  Check 'the private package sources get feed credentials, the public one does not' ($message -like '*FEEDS: Other Feed,PRIVATE,TEAM*') $message
+  Check 'a source that feedAccounts matches gets that account, the others the usual one' ($message -like "*FEED_HASHES: Other Feed=$usual;PRIVATE=$usual;TEAM=$team*") $message
+  $feedJson = $feedResult | ConvertTo-Json -Depth 6
+  Check 'the result names the sources, not the credentials' ((@($feedResult.feedSources) -join ',') -eq 'PRIVATE,Other Feed,TEAM' -and $feedJson -notlike "*$feedPassword*" -and $feedJson -notlike "*$teamPassword*") (@($feedResult.feedSources) -join ',')
+  $workerLog = Get-Content -LiteralPath (Join-Path $jobs 'env1\worker.log') -Raw
+  Check 'the worker log says which variable each source''s user came from' ($workerLog -like '*PRIVATE (from JF_USER), Other Feed (from JF_USER), TEAM (from TEAM_FEED_USER)*') $workerLog
   $feedRepo = Join-Path $work 'feedrepo'
   git init --quiet -b main $feedRepo
-  Set-Content -LiteralPath (Join-Path $feedRepo 'NuGet.Config') -Value '<configuration><packageSources><add key="fine" value="https://x.jfrog.io/a" /><add key="bad=name" value="https://x.jfrog.io/b" /></packageSources></configuration>'
+  Set-Content -LiteralPath (Join-Path $feedRepo 'NuGet.Config') -Value '<configuration><packageSources><add key="fine" value="https://x.jfrog.io/a" /><add key="bad=name" value="https://x.jfrog.io/b" /><add key="team" value="https://x.jfrog.io/team-feed/c" /></packageSources></configuration>'
   git -C $feedRepo add NuGet.Config
   $call = ". '$runnerDir\lib.ps1'; `$found = Set-NuGetFeedCredentials '$feedRepo' (Get-RtfxConfig '$root'); (`$found.sources -join ',') + ' | ' + (`$found.warnings -join ' ; ')"
   $named = "$(& $pwsh -NoProfile -Command $call)"
-  Check 'a source whose name no variable can carry is reported, not renamed' ($named -like 'fine | *bad=name*no environment variable can carry*') $named
+  Check 'a source whose name no variable can carry is reported, not renamed' ($named -like 'fine,team | *bad=name*no environment variable can carry*') $named
   $without = "$(& $pwsh -NoProfile -Command "Remove-Item Env:\JF_PASS; $call")"
-  Check 'missing feed credentials are a warning that names the sources' ($without -like ' | *fine, bad=name*JF_USER and JF_PASS*') $without
+  Check 'missing feed credentials are a warning that names the sources, and cost no other account''s sources' ($without -like 'team | *fine, bad=name*JF_USER and JF_PASS*' -and $without -notlike '*TEAM_FEED*') $without
+  $withoutTeam = "$(& $pwsh -NoProfile -Command "Remove-Item Env:\TEAM_FEED_USER; $call")"
+  Check 'and the same for an account from feedAccounts' ($withoutTeam -like 'fine | *(team) need TEAM_FEED_USER and TEAM_FEED_PASS*') $withoutTeam
+  $badRoot = Join-Path $work 'badroot'
+  New-Item -ItemType Directory -Force $badRoot | Out-Null
+  Set-Content -LiteralPath (Join-Path $badRoot 'config.json') -Value '{ "feedAccounts": [ { "match": "*/team-feed/*", "userVar": "TEAM_FEED_USER" } ] }'
+  $refusal = "$(& $pwsh -NoProfile -Command ". '$runnerDir\lib.ps1'; try { [void](Get-RtfxConfig '$badRoot'); 'ACCEPTED' } catch { `$_.Exception.Message }")"
+  Check 'a feedAccounts entry that is incomplete is refused by name' ($refusal -like "*feedAccounts*needs 'passVar'*") $refusal
 
   # --- a run that all but used up its credits
   Submit 'nearcap1' 'FAKE:nearcap'
@@ -437,8 +459,8 @@ try {
   Check 'models: the debug log is gone' (-not (Get-ChildItem -LiteralPath $root -Directory -Filter 'models-run-*'))
   $leaked = @(Get-ChildItem -LiteralPath $root -File -Recurse | Where-Object { $_.Length -lt 5MB } | Select-String -Pattern 'fake-secret-header-value' -List)
   Check 'models: nothing kept the header the log carried' ($leaked.Count -eq 0) ($leaked.Path -join ',')
-  $written = @(Get-ChildItem -LiteralPath $root -File -Recurse | Where-Object { $_.Length -lt 5MB } | Select-String -Pattern $feedPassword -SimpleMatch -List)
-  Check 'no file the runner or a job wrote holds the feed password' ($written.Count -eq 0) ($written.Path -join ',')
+  $written = @(Get-ChildItem -LiteralPath $root -File -Recurse | Where-Object { $_.Length -lt 5MB } | Select-String -Pattern $feedPassword, $teamPassword -SimpleMatch -List)
+  Check 'no file the runner or a job wrote holds a feed password' ($written.Count -eq 0) ($written.Path -join ',')
 
   # --- janitor
   $statusFile = Join-Path $jobs 'read1\status.json'
