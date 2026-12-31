@@ -224,6 +224,88 @@ public sealed class McpServerTests : IDisposable
     }
 
     [Fact]
+    public void Non_copilot_model_lists_return_all_models_as_provided()
+    {
+        var agyModels = new JsonObject
+        {
+            ["agent"] = "agy",
+            ["fetchedAt"] = "2026-12-31T00:00:00Z",
+            ["models"] = new JsonArray(
+                new JsonObject { ["id"] = "gemini-4-neon-high", ["name"] = "Gemini Neon (High)" },
+                new JsonObject { ["id"] = "gemini-helium-low", ["name"] = "Gemini Helium (Low)" }),
+        };
+
+        var list = Tools.ModelList(agyModels, _runner.Config, "agy");
+
+        Assert.Equal("agy", (string?)list["agent"]);
+        Assert.Equal(["gemini-4-neon-high", "gemini-helium-low"], ((JsonArray)list["models"]!).Select(m => (string)m!["id"]!));
+        Assert.False(list.ContainsKey("otherIds"));
+    }
+
+    [Fact]
+    public async Task Multi_runner_status_and_routing_handle_separate_roots_per_agent()
+    {
+        using var secondary = new FakeRunner();
+        _runner.Heartbeat(TimeSpan.Zero, agents: ["copilot"]);
+        secondary.Heartbeat(TimeSpan.Zero, agents: ["claude", "agy"]);
+
+        var config = new RtfxConfig(
+            RemoteHost: ".",
+            RemoteRoot: _runner.Root.Replace('\\', '/'),
+            LocalRepos: _runner.Repos,
+            Cache: _runner.Config.Cache,
+            DefaultModel: "test-model",
+            DefaultAgent: "copilot",
+            Agents: new Dictionary<string, AgentTarget>
+            {
+                ["agy"] = new AgentTarget(".", secondary.Root.Replace('\\', '/'), "gemini-4-neon-high"),
+                ["claude"] = new AgentTarget(".", secondary.Root.Replace('\\', '/'), "sonnet"),
+            });
+        var server = new McpServer(new Rtfx.Runner.RunnerClient(config), TextReader.Null, TextWriter.Null, _log);
+
+        async Task<(string Text, bool IsError)> CallMulti(string tool, JsonObject args)
+        {
+            var req = new JsonObject { ["jsonrpc"] = "2.0", ["id"] = 1, ["method"] = "tools/call", ["params"] = new JsonObject { ["name"] = tool, ["arguments"] = args } };
+            var resp = (await server.RespondAsync(req.ToJsonString(), None))!;
+            var res = (JsonObject)resp["result"]!;
+            return ((string)res["content"]![0]!["text"]!, res["isError"]?.GetValue<bool>() == true);
+        }
+
+        var (statusText, statusErr) = await CallMulti("status", []);
+        Assert.False(statusErr);
+        var status = (JsonObject)JsonNode.Parse(statusText)!;
+        Assert.Equal(2, ((JsonArray)status["runners"]!).Count);
+
+        var (fanText, fanErr) = await CallMulti("fan_out", new JsonObject
+        {
+            ["jobs"] = new JsonArray(
+                new JsonObject { ["task"] = "copilot task", ["repo"] = "demo", ["mode"] = "read", ["agent"] = "copilot" },
+                new JsonObject { ["task"] = "agy task", ["repo"] = "demo", ["mode"] = "read", ["agent"] = "agy" }),
+        });
+        Assert.False(fanErr);
+        var fan = (JsonObject)JsonNode.Parse(fanText)!;
+        var copilotId = (string)fan["job_ids"]![0]!;
+        var agyId = (string)fan["job_ids"]![1]!;
+
+        // Copilot job landed on primary runner; agy job landed on secondary runner.
+        Assert.True(File.Exists(_runner.PathOf($"jobs/{copilotId}/job.json")));
+        Assert.False(File.Exists(secondary.PathOf($"jobs/{copilotId}/job.json")));
+        Assert.True(File.Exists(secondary.PathOf($"jobs/{agyId}/job.json")));
+        Assert.False(File.Exists(_runner.PathOf($"jobs/{agyId}/job.json")));
+        Assert.Equal("gemini-4-neon-high", (string?)secondary.Read($"jobs/{agyId}/job.json")["model"]);
+
+        // Mark both done on their respective runners and verify wait resolves both cleanly.
+        _runner.Status(copilotId, "done");
+        secondary.Status(agyId, "done");
+        var (waitText, waitErr) = await CallMulti("wait", new JsonObject { ["job_ids"] = new JsonArray(copilotId, agyId), ["timeout_s"] = 5 });
+        Assert.False(waitErr);
+        var waited = (JsonObject)JsonNode.Parse(waitText)!;
+        Assert.True((bool)waited["all_done"]!);
+        Assert.Equal("done", (string?)waited["jobs"]![0]!["state"]);
+        Assert.Equal("done", (string?)waited["jobs"]![1]!["state"]);
+    }
+
+    [Fact]
     public async Task The_server_answers_over_its_pipes_one_line_per_message()
     {
         var input = new StringReader(

@@ -1,17 +1,21 @@
 <#
-  Refreshes models.json, the list of models Copilot offers with their prices. Started by runner.ps1
-  when a models.request file appears, inside the desktop session like every job.
-
-  Copilot has no command that prints the catalog, but it logs the one it downloads at debug level.
-  So this runs one tiny prompt with a debug log, takes the catalog out of the log, and deletes the
-  log in the same step: a debug log can hold request headers.
+  Refreshes a backend's model catalog on the worker, started by runner.ps1 when a models request
+  marker appears, inside the desktop session like every job:
+    - copilot: models.json / models.status.json (one tiny prompt with debug log to extract CAPI catalog)
+    - agy:     models.agy.json / models.agy.status.json (runs `agy models` directly, no LLM call)
+    - claude:  models.claude.json / models.claude.status.json (configured aliases + CLI version check)
 #>
-param([Parameter(Mandatory)][string]$Root)
+param(
+  [Parameter(Mandatory)][string]$Root,
+  [ValidateSet('copilot', 'claude', 'agy')][string]$Agent = 'copilot'
+)
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib.ps1')
 
-$statusFile = Join-Path $Root 'models.status.json'
+$suffix = if ($Agent -eq 'copilot') { '' } else { ".$Agent" }
+$modelsFile = Join-Path $Root "models$suffix.json"
+$statusFile = Join-Path $Root "models$suffix.status.json"
 $scratch = Join-Path $Root "models-run-$PID"
 $logDir = Join-Path $scratch 'log'
 $workDir = Join-Path $scratch 'cwd'
@@ -72,7 +76,6 @@ function Find-Catalog([string]$Text) {
   $at = 0
   while ($at -lt $Text.Length -and ($at = $Text.IndexOf('"capabilities"', $at)) -ge 0) {
     $next = $at + 14
-    # The list starts at one of the few brackets before this model's capabilities.
     :search foreach ($opener in '[', '{') {
       $start = $Text.LastIndexOf($opener, $at)
       for ($hop = 0; $hop -lt 8 -and $start -ge 0; $hop++) {
@@ -122,10 +125,64 @@ function Get-PriceBand($Band) {
 }
 
 try {
-  Write-JsonFile $statusFile @{ state = 'running'; startedAt = Get-UtcStamp; pid = $PID }
+  Write-JsonFile $statusFile @{ state = 'running'; agent = $Agent; startedAt = Get-UtcStamp; pid = $PID }
   $config = Get-RtfxConfig $Root
+  if ($Agent -notin @($config.agents)) { throw "agent '$Agent' is not enabled on this runner (enabled: $(@($config.agents) -join ', '))" }
   [void](Remove-SecretEnvironment $config)
   Set-GitGuards
+  [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+
+  if ($Agent -eq 'agy') {
+    $ErrorActionPreference = 'Continue'
+    $output = @(& $config.agy models 2>&1)
+    $exitCode = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    Set-Location -LiteralPath $Root
+    if ($exitCode -ne 0) {
+      $tail = (($output | Select-Object -Last 5) -join ' ').Trim()
+      throw "agy models exited $exitCode. $tail".Trim()
+    }
+    $models = @()
+    foreach ($rawLine in $output) {
+      $line = ([string]$rawLine).Trim()
+      if (-not $line -or -not $line.Contains("`t")) { continue }
+      $parts = $line -split "`t", 2
+      $id = $parts[0].Trim()
+      $name = $parts[1].Trim()
+      if ($id -and $id -match '^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$') {
+        $models += , ([ordered]@{ id = $id; name = $name })
+      }
+    }
+    if ($models.Count -eq 0) { throw 'agy models returned no models' }
+    Write-JsonFile $modelsFile ([ordered]@{
+      fetchedAt = Get-UtcStamp; agent = 'agy'; host = $env:COMPUTERNAME; count = $models.Count; models = $models
+    })
+    Write-JsonFile $statusFile @{ state = 'done'; agent = 'agy'; finishedAt = Get-UtcStamp; count = $models.Count }
+    return
+  }
+
+  if ($Agent -eq 'claude') {
+    $ErrorActionPreference = 'Continue'
+    $versionOut = (@(& $config.claude --version 2>&1) -join ' ').Trim()
+    $exitCode = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    Set-Location -LiteralPath $Root
+    if ($exitCode -ne 0) { throw "claude --version exited $exitCode. $versionOut".Trim() }
+    $models = @($config.claudeModels)
+    Write-JsonFile $modelsFile ([ordered]@{
+      fetchedAt  = Get-UtcStamp
+      agent      = 'claude'
+      host       = $env:COMPUTERNAME
+      cliVersion = $versionOut
+      note       = 'Claude Code accepts these tier aliases as well as full model ids (e.g. claude-sonnet-4-6).'
+      count      = $models.Count
+      models     = $models
+    })
+    Write-JsonFile $statusFile @{ state = 'done'; agent = 'claude'; finishedAt = Get-UtcStamp; count = $models.Count }
+    return
+  }
+
+  # Copilot: run one tiny prompt with a debug log to capture the CAPI catalog.
   New-Item -ItemType Directory -Force $logDir, $workDir | Out-Null
 
   $copilotArgs = @(
@@ -139,7 +196,6 @@ try {
   if ($config.probeModel) { $copilotArgs += @('--model', [string]$config.probeModel) }
   foreach ($server in @(Get-McpServerNames $workDir)) { $copilotArgs += @('--disable-mcp-server', $server, "--deny-tool=$server") }
 
-  [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
   $ErrorActionPreference = 'Continue'
   & $config.copilot @copilotArgs 2> (Join-Path $scratch 'copilot.err') > (Join-Path $scratch 'copilot.jsonl')
   $exitCode = $LASTEXITCODE
@@ -194,8 +250,8 @@ try {
       plans             = $billing.restricted_to
     }
   }
-  Write-JsonFile (Join-Path $Root 'models.json') ([ordered]@{
-    fetchedAt = Get-UtcStamp; host = $env:COMPUTERNAME; probeCredits = $credits; count = @($models).Count
+  Write-JsonFile $modelsFile ([ordered]@{
+    fetchedAt = Get-UtcStamp; agent = 'copilot'; host = $env:COMPUTERNAME; probeCredits = $credits; count = @($models).Count
     priceUnit = 'AI credits per perTokens tokens; one AI credit is 0.01 USD'
     models = @($models | Sort-Object { $_.id })
   })
@@ -204,11 +260,11 @@ try {
   Remove-Item -LiteralPath (Join-Path $Root 'models.excerpt.txt') -Force -ErrorAction SilentlyContinue
   # Before the status says done: whoever waits on it should find nothing of the run left.
   Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
-  Write-JsonFile $statusFile @{ state = 'done'; finishedAt = Get-UtcStamp; count = @($models).Count; credits = $credits }
+  Write-JsonFile $statusFile @{ state = 'done'; agent = 'copilot'; finishedAt = Get-UtcStamp; count = @($models).Count; credits = $credits }
 }
 catch {
   Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
-  Write-JsonFile $statusFile @{ state = 'failed'; finishedAt = Get-UtcStamp; error = $_.Exception.Message }
+  Write-JsonFile $statusFile @{ state = 'failed'; agent = $Agent; finishedAt = Get-UtcStamp; error = $_.Exception.Message }
   exit 1
 }
 finally {

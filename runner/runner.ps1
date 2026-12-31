@@ -1,7 +1,8 @@
 <#
-  The rtfx job runner. Lives in the logged-on desktop session of the box that has Copilot CLI, because
-  that is the only place Copilot is signed in. It polls jobs\<id>\ folders under -Root, starts one
-  worker (job.ps1) per queued job, and enforces the concurrency limit, cancel markers and timeouts.
+  The rtfx job runner. Lives in the logged-on desktop session of a worker box (or your own machine),
+  because that is where Copilot CLI, Claude Code and Antigravity CLI are signed in. It polls
+  jobs\<id>\ folders under -Root, starts one worker (job.ps1) per queued job, and enforces the
+  concurrency limit, cancel markers and timeouts.
 
   A job is picked up once its status.json says "queued", so the submitter writes job.json and task.md
   first and status.json last. Dropping a file named "cancel" into the job folder stops it.
@@ -25,22 +26,28 @@ $mutex = [Threading.Mutex]::new($false, "Global\rtfx-runner-$rootHash")
 try { $held = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $held = $true }
 if (-not $held) { exit 0 }
 
-$config = Get-RtfxConfig $Root
-$pwsh = (Get-Process -Id $PID).Path
-$finished = @{}
-$started = $false
-$lastJanitor = [DateTime]::UtcNow
-$cleanupRetry = @{}
-$lastListing = $null
-$modelsProcess = $null
-$modelsStarted = $null
-
 function Write-RunnerLog([string]$Message) {
   if ((Test-Path -LiteralPath $runnerLog) -and (Get-Item -LiteralPath $runnerLog).Length -gt 5MB) {
     Move-Item -LiteralPath $runnerLog -Destination "$runnerLog.1" -Force
   }
   Add-LogLine $runnerLog $Message
 }
+
+try {
+  $config = Get-RtfxConfig $Root
+}
+catch {
+  Write-RunnerLog "startup failed: $($_.Exception.Message)"
+  throw
+}
+$pwsh = (Get-Process -Id $PID).Path
+$finished = @{}
+$started = $false
+$lastJanitor = [DateTime]::UtcNow
+$cleanupRetry = @{}
+$lastListing = $null
+$modelsProcesses = @{}
+$modelsStarted = @{}
 
 # Ends a job from the outside: kill its process tree, then write the result. A write job that was
 # stopped keeps what it had done: its work is gathered the same way as when it finishes on its own.
@@ -84,8 +91,8 @@ function Start-RtfxJob([string]$JobDir) {
   $process = Start-Process -FilePath $pwsh -ArgumentList $arguments -WindowStyle Hidden -PassThru
   $stamp = $null
   try { $stamp = $process.StartTime.ToUniversalTime().Ticks.ToString() } catch { }
-  Set-JobStatus $JobDir @{ state = 'running'; startedAt = Get-UtcStamp; pid = $process.Id; pidStart = $stamp; timeoutMin = $job.timeoutMin }
-  Write-RunnerLog "job $id started (worker pid $($process.Id), $($job.repo), mode $($job.mode))"
+  Set-JobStatus $JobDir @{ state = 'running'; agent = $job.agent; startedAt = Get-UtcStamp; pid = $process.Id; pidStart = $stamp; timeoutMin = $job.timeoutMin }
+  Write-RunnerLog "job $id started (worker pid $($process.Id), $($job.agent), $($job.repo), mode $($job.mode))"
   return $true
 }
 
@@ -95,11 +102,18 @@ function Start-RtfxJob([string]$JobDir) {
 function Remove-FetchedWork {
   foreach ($dir in Get-ChildItem -LiteralPath $worktreeRoot -Directory) {
     $jobDir = Join-Path $jobsRoot $dir.Name
-    if (-not (Test-Path -LiteralPath (Join-Path $jobDir 'fetched'))) { continue }
+    $fetchedFile = Join-Path $jobDir 'fetched'
+    if (-not (Test-Path -LiteralPath $fetchedFile)) { continue }
     if ($cleanupRetry.ContainsKey($dir.Name) -and [DateTime]::UtcNow -lt $cleanupRetry[$dir.Name]) { continue }
     $status = Get-JobStatus $jobDir
     if (-not $status -or $status.state -notin $RtfxTerminalStates) { continue }
-    if (Remove-JobWork $jobDir $config $worktreeRoot) { $cleanupRetry.Remove($dir.Name); Write-RunnerLog "job $($dir.Name) was fetched; removed its worktree" }
+    $marker = ''
+    try { $marker = Get-Content -LiteralPath $fetchedFile -Raw -ErrorAction SilentlyContinue } catch { }
+    $keepBranch = [bool]($marker -match '\bkeep-branch\b')
+    if (Remove-JobWork $jobDir $config $worktreeRoot -KeepBranch:$keepBranch) {
+      $cleanupRetry.Remove($dir.Name)
+      Write-RunnerLog "job $($dir.Name) was fetched; removed its worktree$(if ($keepBranch) { ' (kept branch)' } else { '' })"
+    }
     else { $cleanupRetry[$dir.Name] = [DateTime]::UtcNow.AddMinutes(5) }
   }
 }
@@ -132,24 +146,31 @@ function Invoke-Janitor {
   }
 }
 
-# The model catalog is refreshed on request: whoever wants it drops a models.request file.
-# One refresh at a time; one that hangs is killed, and its debug log with it.
+# Each agent's model catalog is refreshed on request: whoever wants it drops models.request (copilot)
+# or models.<agent>.request (claude, agy). One refresh at a time per agent; one that hangs is killed.
 function Invoke-ModelsRequest {
-  if ($script:modelsProcess -and $script:modelsProcess.HasExited) { $script:modelsProcess = $null }
-  if ($script:modelsProcess -and ([DateTime]::UtcNow - $script:modelsStarted).TotalMinutes -gt [double]$config.modelsTimeoutMin) {
-    Stop-ProcessTree $script:modelsProcess.Id
-    $script:modelsProcess = $null
-    Remove-ModelsScratch 0
-    Write-JsonFile (Join-Path $Root 'models.status.json') @{ state = 'failed'; finishedAt = Get-UtcStamp; error = "stopped after $($config.modelsTimeoutMin) minutes" }
-    Write-RunnerLog 'models: refresh timed out'
-  }
-  $request = Join-Path $Root 'models.request'
-  if (-not $script:modelsProcess -and (Test-Path -LiteralPath $request)) {
-    Remove-Item -LiteralPath $request -Force
-    $arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$modelsScript`" -Root `"$Root`""
-    $script:modelsProcess = Start-Process -FilePath $pwsh -ArgumentList $arguments -WindowStyle Hidden -PassThru
-    $script:modelsStarted = [DateTime]::UtcNow
-    Write-RunnerLog "models: refresh started (pid $($script:modelsProcess.Id))"
+  foreach ($agent in $RtfxAgents) {
+    $suffix = if ($agent -eq 'copilot') { '' } else { ".$agent" }
+    $proc = $script:modelsProcesses[$agent]
+    if ($proc -and $proc.HasExited) { $script:modelsProcesses.Remove($agent); $script:modelsStarted.Remove($agent); $proc = $null }
+    if ($proc -and ([DateTime]::UtcNow - $script:modelsStarted[$agent]).TotalMinutes -gt [double]$config.modelsTimeoutMin) {
+      Stop-ProcessTree $proc.Id
+      $script:modelsProcesses.Remove($agent)
+      $script:modelsStarted.Remove($agent)
+      $proc = $null
+      if ($agent -eq 'copilot') { Remove-ModelsScratch 0 }
+      Write-JsonFile (Join-Path $Root "models$suffix.status.json") @{ state = 'failed'; agent = $agent; finishedAt = Get-UtcStamp; error = "stopped after $($config.modelsTimeoutMin) minutes" }
+      Write-RunnerLog "models ($agent): refresh timed out"
+    }
+    $request = Join-Path $Root "models$suffix.request"
+    if (-not $proc -and (Test-Path -LiteralPath $request)) {
+      Remove-Item -LiteralPath $request -Force
+      $arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$modelsScript`" -Root `"$Root`" -Agent `"$agent`""
+      $startedProc = Start-Process -FilePath $pwsh -ArgumentList $arguments -WindowStyle Hidden -PassThru
+      $script:modelsProcesses[$agent] = $startedProc
+      $script:modelsStarted[$agent] = [DateTime]::UtcNow
+      Write-RunnerLog "models ($agent): refresh started (pid $($startedProc.Id))"
+    }
   }
 }
 
@@ -180,7 +201,10 @@ while ($true) {
       elseif ($status.state -eq 'running') { $running += $item }
       elseif ($status.state -in $RtfxTerminalStates) {
         $finished[$dir.Name] = Get-JobSummary $dir.FullName $status
-        if ($started) { Write-RunnerLog "job $($dir.Name) is $($status.state) ($($status.credits) credits)" }
+        if ($started) {
+          $costNote = if ($null -ne $status.credits) { "$($status.credits) credits" } elseif ($null -ne $status.costUsd) { "`$$($status.costUsd)" } else { 'no cost reported' }
+          Write-RunnerLog "job $($dir.Name) is $($status.state) ($costNote)"
+        }
       }
     }
     $started = $true   # jobs already finished when the runner came up are not news
@@ -206,6 +230,8 @@ while ($true) {
 
     Write-JsonFile (Join-Path $Root 'heartbeat.json') ([ordered]@{
       at = Get-UtcStamp; pid = $PID; version = $RtfxVersion; host = $env:COMPUTERNAME
+      reposRoot = [IO.Path]::GetFullPath([string]$config.reposRoot)
+      defaultAgent = $config.defaultAgent; agents = @($config.agents)
       running = @($active); queued = $waiting; maxConcurrent = [int]$config.maxConcurrent
     })
 

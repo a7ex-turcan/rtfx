@@ -47,15 +47,25 @@ Any job that spent nine tenths or more of its credit cap is flagged: `nearCredit
 - The exception to the strip is NuGet: for each source in the repository's `Nuget.config` whose
   host is a private feed, the worker sets `NuGetPackageSourceCredentials_<source name>` for the
   job. See [Private NuGet feeds](configuration.md#private-nuget-feeds).
-- No MCP server runs: the ones the user and the repository configure are switched off by name, and
-  their tools denied.
+- MCP servers are blocked from running or being called: Copilot switches off configured user and
+  repo servers by name and denies their tools; Claude runs with
+  `--safe-mode --restricted --strict-mcp-config --disable-slash-commands` (starting no user or repo
+  MCP servers, plugins or hooks, confining file tools to the worktree, and ignoring user/project/local
+  settings); `agy` hides workspace `.agents/mcp_config.json` (`hidePaths`), runs with
+  `--no-server --disable-slash-commands`, clears `hooks`, sets `allowNonWorkspaceAccess: false`,
+  and denies `mcp(*)`, `read_url(*)` and `execute_url(*)` in its per-job `--settings` file. Because
+  `agy` currently has no per-session flag to skip global `~/.gemini/config/mcp_config.json`, any
+  enabled global servers there may still start (with all their tool calls denied), and `result.json`
+  warns when enabled global servers are configured.
 - It does not see the repository's skills, commands, agents, hooks and settings for coding agents,
-  nor its MCP server lists (`hidePaths`). Those are another agent's workflows, and Copilot would
-  load them. The worker marks the files skip-worktree and deletes them from the worktree, so git
-  reports nothing and a write job's commits leave them alone. `CLAUDE.md` and `.claude/rules` stay:
-  they are the repository's conventions.
+  nor its MCP server lists (`hidePaths`). Those are another agent's workflows. The worker marks the
+  files skip-worktree and deletes them from the worktree, so git reports nothing and a write job's
+  commits leave them alone. `CLAUDE.md`, `.claude/rules`, `AGENTS.md`, `GEMINI.md` and
+  `.github/copilot-instructions.md` stay: they are the repository's conventions.
 - Deny rules (`denyTools`) block `git push`, remotes, git config, history rewriting, `gh`, HTTP
-  clients, ssh, docker, package publishing and scheduled tasks. Deny rules win over every allow.
+  clients, ssh, docker, package publishing and scheduled tasks across all three backends
+  (`--deny-tool` for Copilot, `--disallowedTools` for both `Bash` and `PowerShell` on Claude, and
+  `permissions.deny` `command(...)` rules on `agy`). Deny rules win over every allow.
 - Git itself cannot push or reach the remote, whatever command asks it to: through the job's
   environment every push URL is rewritten to one that cannot work, and git's ssh command is one
   that does not exist. The worker fetches before it sets this up.
@@ -82,15 +92,15 @@ jobs\<id>\job.json       the request
 jobs\<id>\task.md        the brief
 jobs\<id>\status.json    queued, running, done, failed, cancelled or timeout
 jobs\<id>\cancel         create this file to stop the job
-jobs\<id>\copilot.jsonl  Copilot's raw output
-jobs\<id>\result.json    final report, credits, and for a write job the commits and the bundle
+jobs\<id>\<agent>.jsonl  the agent's raw output (copilot.jsonl, claude.jsonl or agy.jsonl)
+jobs\<id>\result.json    final report, credits/cost/tokens, and for a write job the commits and the bundle
 jobs\<id>\result.bundle  a write job's branch, as a git bundle
 jobs\<id>\result.patch   the same change as text, for reading before a fetch
 jobs\<id>\fetched        create this file once the bundle has been fetched
 jobs\<id>\worker.log     what the worker did, including the names of the variables it removed
 wt\<id>\                 the job's worktree
-models.request           create this file to have models.json refreshed
-models.json              the models Copilot offers, with prices
+models.request           create this file (or models.agy.request / models.claude.request) to refresh models
+models.json              Copilot models (models.agy.json for agy, models.claude.json for claude)
 index.json               every job's state in one file, newest first
 heartbeat.json           written by the runner every few seconds
 runner.log
@@ -109,9 +119,11 @@ The runner picks a job up only once its status says queued. `client\submit.ps1` 
 | `base` | `main` | branch the job starts from, read as `origin/<base>` |
 | `commit` | none | an exact commit to start from instead, such as a pull request's head |
 | `mode` | `write` | `read` or `write` |
-| `model` | Copilot's own | Copilot model id, as listed in `models.json` |
-| `effort` | `medium` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max` |
-| `maxCredits` | 30 | AI credit cap for the run; 30 is Copilot's minimum, 200 the runner's ceiling |
+| `agent` | runner's `defaultAgent` (`copilot`) | `copilot`, `claude` or `agy` |
+| `model` | CLI's own | model id for the chosen agent |
+| `effort` | `medium` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max` (checked per agent) |
+| `maxCredits` | 30 (Copilot only) | Copilot AI credit cap; 30 is Copilot's minimum, 200 the runner's ceiling |
+| `maxBudgetUsd` | none (Claude only) | optional Claude Code max spend in USD |
 | `timeoutMin` | 45 | the runner stops the job after this long |
 | `allowTools` | none | read jobs: extra Copilot allow rules, such as `shell(cargo test)`; deny rules still win |
 | `gitName`, `gitEmail` | required for write | who the job's commits are made as |

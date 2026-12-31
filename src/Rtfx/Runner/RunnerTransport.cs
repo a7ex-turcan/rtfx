@@ -30,6 +30,9 @@ public static class RunnerTransport
     public static IRunnerTransport For(RtfxConfig config) =>
         config.IsLocal ? new LocalTransport(config.RemoteRoot, config.RunnerScripts) : new ScpTransport(config.RemoteHost, config.RemoteRoot);
 
+    public static IRunnerTransport For(AgentTarget target) =>
+        target.IsLocal ? new LocalTransport(target.RemoteRoot, target.RunnerScripts) : new ScpTransport(target.RemoteHost, target.RemoteRoot);
+
     /// <summary>Script arguments travel inside one ssh command string, so they are held to characters no shell reads as syntax.</summary>
     internal static void CheckScriptArguments(string script, IReadOnlyList<string> arguments)
     {
@@ -202,13 +205,17 @@ public sealed class LocalTransport(string root, string? scripts) : IRunnerTransp
     public async Task<string> RunScriptAsync(string script, IReadOnlyList<string> arguments, CancellationToken cancellationToken)
     {
         RunnerTransport.CheckScriptArguments(script, arguments);
-        if (scripts is null)
+        var scriptsDir = scripts ?? Local("");
+        var scriptPath = Path.Combine(scriptsDir, script);
+        if (!File.Exists(scriptPath))
         {
-            throw new RunnerException("RTFX_RUNNER_SCRIPTS is not set, so a local runner root has no scripts to run.");
+            throw new RunnerException(scripts is null
+                ? $"{script} was not found in {scriptsDir} (and RTFX_RUNNER_SCRIPTS is not set)."
+                : $"{script} was not found in {scriptsDir}.");
         }
 
         var result = await ProcessRunner.RunAsync(
-            "pwsh", ["-NoProfile", "-File", Path.Combine(scripts, script), .. arguments, "-Root", Local("")], TimeSpan.FromMinutes(2), cancellationToken).ConfigureAwait(false);
+            "pwsh", ["-NoProfile", "-File", scriptPath, .. arguments, "-Root", Local("")], TimeSpan.FromMinutes(2), cancellationToken).ConfigureAwait(false);
         return result.ExitCode == 0 ? result.Output : throw new RunnerException($"{script} failed: {result.Message}");
     }
 }

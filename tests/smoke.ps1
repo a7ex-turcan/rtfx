@@ -97,7 +97,7 @@ try {
   git -C $demo remote add origin $remote
   git -C $demo push --quiet -u origin main 2>$null
 
-  @{ reposRoot = $repos; copilot = (Join-Path $PSScriptRoot 'fake-copilot.ps1'); pollSeconds = 1; maxConcurrent = 2; janitorMinutes = 0.05
+  @{ reposRoot = $repos; copilot = (Join-Path $PSScriptRoot 'fake-copilot.ps1'); claude = (Join-Path $PSScriptRoot 'fake-claude.ps1'); agy = (Join-Path $PSScriptRoot 'fake-agy.ps1'); pollSeconds = 1; maxConcurrent = 2; janitorMinutes = 0.05
      feedAccounts = @(@{ match = '*/team-feed/*'; userVar = 'TEAM_FEED_USER'; passVar = 'TEAM_FEED_PASS' }) } |
     ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $root 'config.json')
 
@@ -108,10 +108,13 @@ try {
   $teamPassword = 'smoke-team-pass-5528'
   $env:TEAM_FEED_USER = 'team-user'
   $env:TEAM_FEED_PASS = $teamPassword
-  # A Copilot home of our own, so the test never reads the real user's MCP configuration.
+  # A Copilot home and an agy Gemini home of our own, so the test never reads the real user's MCP configs.
   $env:COPILOT_HOME = Join-Path $work 'copilot-home'
   New-Item -ItemType Directory -Force $env:COPILOT_HOME | Out-Null
   Set-Content -LiteralPath (Join-Path $env:COPILOT_HOME 'mcp-config.json') -Value '{ "mcpServers": { "mine": { "command": "z" } } }'
+  $env:AGY_GEMINI_HOME = Join-Path $work 'agy-gemini-home'
+  New-Item -ItemType Directory -Force (Join-Path $env:AGY_GEMINI_HOME 'config') | Out-Null
+  Set-Content -LiteralPath (Join-Path $env:AGY_GEMINI_HOME 'config\mcp_config.json') -Value '{ "mcpServers": { "global-mcp": { "command": "x" }, "disabled-mcp": { "command": "y", "disabled": true } } }'
   # The client scripts talk to this runner root as a local folder instead of over scp.
   $env:RTFX_HOST = '.'
   $env:RTFX_ROOT = $root
@@ -446,7 +449,98 @@ try {
     Check 'mcp: discard has the runner drop an unwanted job''s worktree' ($dropped.code -eq 0 -and (Wait-Until { -not (Test-Path -LiteralPath (Join-Path $root 'wt\write3')) } 30)) $dropped.text
     $catalog = Mcp 'models'
     Check 'mcp: models lists what Copilot offers, cheapest first' ($catalog.code -eq 0 -and $catalog.json.models[0].id -eq 'fake-small' -and $catalog.json.defaultModel -eq 'fake-model') $catalog.text
+
+    $agyCatalog = Mcp 'models' @{ agent = 'agy' }
+    Check 'mcp: models(agent=agy) returns agy models from agy models' ($agyCatalog.code -eq 0 -and $agyCatalog.json.agent -eq 'agy' -and $agyCatalog.json.models[0].id -eq 'gemini-4-neon-high') $agyCatalog.text
+
+    $claudeCatalog = Mcp 'models' @{ agent = 'claude' }
+    Check 'mcp: models(agent=claude) returns claude models' ($claudeCatalog.code -eq 0 -and $claudeCatalog.json.agent -eq 'claude' -and $claudeCatalog.json.models[0].id -eq 'sonnet') $claudeCatalog.text
+
+    # --- claude and agy jobs via MCP server
+    $claudeJob = Mcp 'delegate' @{ task = 'FAKE:write'; repo = 'demo'; agent = 'claude'; ticket = 'CLD-1'; max_budget_usd = 5; wait_seconds = 60 }
+    Check 'mcp: claude write job finishes with commits, cost and bundle' ($claudeJob.code -eq 0 -and $claudeJob.json.state -eq 'done' -and $claudeJob.json.agent -eq 'claude' -and $claudeJob.json.result.costUsd -eq 0.0425 -and @($claudeJob.json.result.commits).Count -eq 2) $claudeJob.text
+    Check 'mcp: claude write job runs in dontAsk mode (not bypassPermissions)' ($claudeJob.json.result.report -like '*PERM_MODE: dontAsk*') $claudeJob.json.result.report
+    $claudeLogs = Mcp 'logs' @{ job_id = $claudeJob.json.job_id; tail = 5 }
+    Check 'mcp: claude logs returns messages and commands' ($claudeLogs.code -eq 0 -and $claudeLogs.json.agent -eq 'claude' -and @($claudeLogs.json.commands).Count -ge 1 -and @($claudeLogs.json.commands)[0].ok -eq $true) $claudeLogs.text
+    $claudePatch = Mcp 'diff' @{ job_id = $claudeJob.json.job_id; path = 'added-by-claude.txt' }
+    Check 'mcp: claude diff returns the file patch' ($claudePatch.code -eq 0 -and $claudePatch.text -like '*+added by fake claude*') $claudePatch.text
+    # Same-machine fetch with the default branch name (rtfx/<id>): worktree must be removed, branch must stay!
+    $claudeId = $claudeJob.json.job_id
+    $claudeFetched = Mcp 'fetch' @{ job_id = $claudeId }
+    Check 'mcp: same-machine fetch with default branch removes worktree and keeps the branch' ($claudeFetched.code -eq 0 -and (Wait-Until { -not (Test-Path -LiteralPath (Join-Path $root "wt\$claudeId")) } 30) -and ((git -C $demo rev-parse "rtfx/$claudeId" 2>$null) -eq $claudeJob.json.result.headCommit)) $claudeFetched.text
+    git -C $demo branch -D "rtfx/$claudeId" *> $null
+
+    $agyJob = Mcp 'delegate' @{ task = 'FAKE:write'; repo = 'demo'; agent = 'agy'; ticket = 'AGY-1'; model = 'gemini-4-neon-high'; wait_seconds = 60 }
+    Check 'mcp: agy write job finishes with commits, tokens and bundle' ($agyJob.code -eq 0 -and $agyJob.json.state -eq 'done' -and $agyJob.json.agent -eq 'agy' -and $agyJob.json.result.tokens.thinking -eq 40 -and @($agyJob.json.result.commits).Count -eq 2) $agyJob.text
+    $agyLogs = Mcp 'logs' @{ job_id = $agyJob.json.job_id; tail = 5 }
+    Check 'mcp: agy logs returns messages and commands' ($agyLogs.code -eq 0 -and $agyLogs.json.agent -eq 'agy' -and @($agyLogs.json.commands).Count -ge 1 -and @($agyLogs.json.commands)[0].tool -eq 'run_command' -and @($agyLogs.json.commands)[0].ok -eq $true) $agyLogs.text
+    $agyFetched = Mcp 'fetch' @{ job_id = $agyJob.json.job_id; branch = 'from-agy' }
+    Check 'mcp: fetch works for an agy write job' ($agyFetched.code -eq 0 -and (git -C $demo rev-parse 'from-agy') -eq $agyJob.json.result.headCommit) $agyFetched.text
+
+    $cross = Mcp 'fan_out' @{ jobs = @(
+      @{ task = 'Summarise the README.'; repo = 'demo'; mode = 'read'; agent = 'copilot' },
+      @{ task = 'Summarise the README.'; repo = 'demo'; mode = 'read'; agent = 'claude' },
+      @{ task = 'Summarise the README.'; repo = 'demo'; mode = 'read'; agent = 'agy' }
+    ) }
+    Check 'mcp: fan_out submits across copilot, claude and agy' ($cross.code -eq 0 -and $cross.json.submitted -eq 3) $cross.text
+    $crossWait = Mcp 'wait' @{ job_ids = @($cross.json.job_ids); timeout_s = 60 }
+    Check 'mcp: all three agents finish in cross-agent fan_out' ($crossWait.code -eq 0 -and $crossWait.json.all_done -eq $true -and @($crossWait.json.jobs | Where-Object { $_.state -eq 'done' }).Count -eq 3) $crossWait.text
   }
+
+  # --- claude and agy backend safety checks (direct runner)
+  Submit 'claude-args' 'FAKE:args' @{ agent = 'claude'; model = 'sonnet'; allowTools = @('shell(cargo test)') }
+  Submit 'claude-budget' 'FAKE:budget' @{ agent = 'claude'; model = 'sonnet'; maxBudgetUsd = 2.5 }
+  Submit 'claude-fail' 'FAKE:fail' @{ agent = 'claude'; model = 'sonnet' }
+  Submit 'agy-args' 'FAKE:args' @{ agent = 'agy'; model = 'gemini-helium-low'; allowTools = @('shell(cargo test)') }
+  Submit 'agy-fail' 'FAKE:fail' @{ agent = 'agy'; model = 'gemini-helium-low' }
+  foreach ($id in 'claude-args', 'claude-budget', 'claude-fail', 'agy-args', 'agy-fail') {
+    [void](Wait-State $id @('done', 'failed', 'cancelled', 'timeout'))
+  }
+  $ca = Result 'claude-args'
+  Check 'claude: runs in safe-mode + restricted with strict MCP, dontAsk, allowedTools and disallowedTools' ($ca.state -eq 'done' -and $ca.finalMessage -like '*--safe-mode*' -and $ca.finalMessage -like '*--restricted*' -and $ca.finalMessage -like '*--strict-mcp-config*' -and $ca.finalMessage -like '*--permission-mode | dontAsk*' -and $ca.finalMessage -like '*--tools | Bash,PowerShell,Read,Glob,Grep*' -and $ca.finalMessage -like '*Bash(cargo test)*' -and $ca.finalMessage -like '*PowerShell(git push *)*') $ca.finalMessage
+  # Verify Complete-Job resolves defaultAgent from runner config when job.json omits agent.
+  $defRoot = Join-Path $work 'default-claude-root'
+  $defJob = Join-Path $defRoot 'jobs\no-agent-field'
+  New-Item -ItemType Directory -Force $defJob | Out-Null
+  Set-Content -LiteralPath (Join-Path $defRoot 'config.json') -Value '{ "defaultAgent": "claude" }'
+  Set-Content -LiteralPath (Join-Path $defJob 'job.json') -Value '{ "id": "no-agent-field", "repo": "demo", "mode": "read" }'
+  Set-Content -LiteralPath (Join-Path $defJob 'status.json') -Value '{ "state": "running", "agent": "claude", "startedAt": "2026-12-31T00:00:00Z" }'
+  Set-Content -LiteralPath (Join-Path $defJob 'claude.jsonl') -Value '{"type":"result","subtype":"success","is_error":false,"result":"claude fallback ok","total_cost_usd":0.01}'
+  & $pwsh -NoProfile -Command ". '$runnerDir\lib.ps1'; Complete-Job '$defJob' 'done' `$null `$null"
+  $defRes = Read-Json (Join-Path $defJob 'result.json')
+  Check 'Complete-Job resolves non-copilot defaultAgent when job.json omits agent' ($defRes.agent -eq 'claude' -and $defRes.finalMessage -eq 'claude fallback ok' -and $defRes.costUsd -eq 0.01 -and $null -eq $defRes.creditCap) ($defRes | ConvertTo-Json -Compress)
+  Check 'claude: an MCP server that connects anyway is reported' (($ca.warnings -join ' ') -like '*sneaky*') ($ca.warnings -join ' ')
+  $cb = Result 'claude-budget'
+  Check 'claude: hitting max_budget_usd adds a warning' ($cb.state -eq 'done' -and ($cb.warnings -join ' ') -like '*maxBudgetUsd cap of 2.5*') ($cb.warnings -join ' ')
+  $cf = Result 'claude-fail'
+  Check 'claude: a failing run is reported' ($cf.state -eq 'failed' -and $cf.error -like '*claude exited 3*asked to fail*') $cf.error
+  $aa = Result 'agy-args'
+  Check 'agy: runs with --no-server, --disable-slash-commands and settings locking down mcp/write/push/hooks' ($aa.state -eq 'done' -and $aa.finalMessage -like '*--no-server*' -and $aa.finalMessage -like '*--disable-slash-commands*' -and $aa.finalMessage -like '*"hooks": {}*' -and $aa.finalMessage -like '*write_file(*)*' -and $aa.finalMessage -like '*mcp(*)*' -and $aa.finalMessage -like '*command(git push)*' -and $aa.finalMessage -like '*command(cargo test)*') $aa.finalMessage
+  Check 'agy: warns about enabled global MCP servers and ignores disabled ones' ((($aa.warnings -join ' ') -like '*global-mcp*') -and (($aa.warnings -join ' ') -notlike '*disabled-mcp*')) ($aa.warnings -join ' | ')
+  $af = Result 'agy-fail'
+  Check 'agy: a failing run is reported' ($af.state -eq 'failed' -and $af.error -like '*agy exited 4*asked to fail*') $af.error
+
+  # client/fetch.ps1 on a same-machine shared checkout: skips git fetch when branch is already at head, removes worktree, keeps branch
+  [void](Client 'submit' @('-Repo', 'demo', '-Task', 'FAKE:write', '-Model', 'fake-model', '-Id', 'write-same'))
+  [void](Client 'wait' @('-Id', 'write-same', '-PollSeconds', '1', '-TimeoutMin', '2'))
+  $sameRes = Result 'write-same'
+  $sameFetch = Client 'fetch' @('-Id', 'write-same', '-Target', $demo)
+  Check 'client fetch: succeeds on same-machine shared checkout, removes worktree and keeps branch' ($sameFetch.code -eq 0 -and $sameFetch.json.alreadyHad -eq $true -and (Wait-Until { -not (Test-Path -LiteralPath (Join-Path $root 'wt\write-same')) } 30) -and ((git -C $demo rev-parse 'rtfx/write-same' 2>$null) -eq $sameRes.headCommit)) $sameFetch.text
+  git -C $demo branch -D 'rtfx/write-same' *> $null
+
+  # Runner startup config error is logged to runner.log before exiting
+  $badAgentRoot = Join-Path $work 'bad-agent-root'
+  New-Item -ItemType Directory -Force $badAgentRoot | Out-Null
+  Set-Content -LiteralPath (Join-Path $badAgentRoot 'config.json') -Value '{ "agents": ["claude", "agy"] }'
+  $badProc = Start-Process -FilePath $pwsh -WindowStyle Hidden -PassThru -ArgumentList "-NoProfile -File `"$runnerDir\runner.ps1`" -Root `"$badAgentRoot`""
+  [void]$badProc.WaitForExit(15000)
+  $badLog = if (Test-Path -LiteralPath (Join-Path $badAgentRoot 'runner.log')) { Get-Content -LiteralPath (Join-Path $badAgentRoot 'runner.log') -Raw } else { '' }
+  Check 'runner logs startup config errors (e.g. defaultAgent not in agents) to runner.log' ($badProc.ExitCode -ne 0 -and $badLog -like '*startup failed*defaultAgent*') $badLog
+
+  $agyList = Client 'models' @('-Agent', 'agy', '-TimeoutMin', '2')
+  Check 'client models -Agent agy returns the agy catalog' ($agyList.code -eq 0 -and $agyList.json.agent -eq 'agy' -and $agyList.json.count -eq 2) $agyList.text
+  $claudeList = Client 'models' @('-Agent', 'claude', '-TimeoutMin', '2')
+  Check 'client models -Agent claude returns the claude catalog' ($claudeList.code -eq 0 -and $claudeList.json.agent -eq 'claude' -and $claudeList.json.count -eq 3) $claudeList.text
 
   # --- the model list
   $listed = Client 'models' @('-TimeoutMin', '2')
@@ -482,7 +576,7 @@ finally {
   if ($runner -and -not $runner.HasExited) { taskkill.exe /PID $runner.Id /T /F *> $null }
   Get-CimInstance Win32_Process -Filter "Name='pwsh.exe'" | Where-Object { $_.CommandLine -like '*rtfx-fake-child*' } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-  foreach ($name in $secretNames + 'COPILOT_HOME', 'RTFX_HOST', 'RTFX_ROOT', 'RTFX_CACHE', 'RTFX_LOCAL_REPOS', 'RTFX_RUNNER_SCRIPTS', 'RTFX_DEFAULT_MODEL') { Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue }
+  foreach ($name in $secretNames + 'COPILOT_HOME', 'AGY_GEMINI_HOME', 'RTFX_HOST', 'RTFX_ROOT', 'RTFX_CACHE', 'RTFX_LOCAL_REPOS', 'RTFX_RUNNER_SCRIPTS', 'RTFX_DEFAULT_MODEL') { Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue }
   if ($Keep) { "kept $work" }
   else { Start-Sleep -Seconds 1; Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
 }

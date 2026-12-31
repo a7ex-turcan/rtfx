@@ -53,15 +53,26 @@ public sealed class FakeRunner : IDisposable
     public JsonObject Read(string relative) => (JsonObject)JsonNode.Parse(File.ReadAllText(PathOf(relative)))!;
 
     /// <summary>A heartbeat as old as <paramref name="age"/>; none at all when null.</summary>
-    public void Heartbeat(TimeSpan? age)
+    public void Heartbeat(TimeSpan? age, string[]? agents = null, string? reposRoot = null)
     {
         if (age is { } old)
         {
-            Write("heartbeat.json", new JsonObject
+            var beat = new JsonObject
             {
                 ["at"] = Stamp(DateTime.UtcNow - old), ["pid"] = 1, ["version"] = "9.9.9", ["host"] = "fake",
                 ["running"] = new JsonArray("a-job"), ["queued"] = 2, ["maxConcurrent"] = 3,
-            });
+            };
+            if (agents is not null)
+            {
+                beat["agents"] = Json.Array(agents);
+            }
+
+            if (reposRoot is not null)
+            {
+                beat["reposRoot"] = reposRoot;
+            }
+
+            Write("heartbeat.json", beat);
         }
     }
 

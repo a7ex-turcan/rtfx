@@ -16,13 +16,13 @@ public static class EntryPoint
         typeof(EntryPoint).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion.Split('+')[0] ?? "0.0.0";
 
     private const string UsageText = """
-        rtfx: hands coding jobs from Claude Code to GitHub Copilot CLI on another machine.
+        rtfx: hands coding jobs between Claude Code, Antigravity CLI (agy) and GitHub Copilot CLI.
 
-          rtfx mcp        run the MCP server on stdin and stdout (what Claude Code starts)
+          rtfx mcp        run the MCP server on stdin and stdout (what Claude Code or agy starts)
           rtfx version    print the version
 
         Settings come from the environment (RTFX_HOST, RTFX_ROOT, RTFX_LOCAL_REPOS, RTFX_CACHE,
-        RTFX_DEFAULT_MODEL), then from config.json next to the executable. See the README.
+        RTFX_DEFAULT_MODEL, RTFX_DEFAULT_AGENT), then from config.json next to the executable. See the README.
         """;
 
     public static async Task<int> RunAsync(string[] args, TextReader stdin, TextWriter stdout, TextWriter stderr)
@@ -57,7 +57,7 @@ public static class EntryPoint
             return Failure;
         }
 
-        var client = new RunnerClient(config, RunnerTransport.For(config));
+        var client = new RunnerClient(config);
         try
         {
             await new McpServer(client, stdin, stdout, stderr).RunAsync(cancellation.Token).ConfigureAwait(false);
