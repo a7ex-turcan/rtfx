@@ -53,8 +53,9 @@ public static class Tools
         Tool("wait",
             "Wait until every listed job has ended (done, failed, cancelled or timeout) or timeout_s has passed, and return each job's "
             + "state. Not an error when time runs out: all_done is false and still_going says how many are left; call wait again. "
-            + "nearCreditCap true on a Copilot job means it spent nine tenths or more of its credit cap, where Copilot cuts a session short: "
-            + "read its result as possibly incomplete.",
+            + "With multiple runners, a job whose runner cannot be reached is reported as state 'unreachable' (not final; call wait again "
+            + "once that runner is reachable). nearCreditCap true on a Copilot job means it spent nine tenths or more of its credit cap, "
+            + "where Copilot cuts a session short: read its result as possibly incomplete.",
             Schema(new JsonObject
             {
                 ["job_ids"] = new JsonObject { ["type"] = "array", ["minItems"] = 1, ["items"] = new JsonObject { ["type"] = "string" }, ["description"] = "Job ids from delegate or fan_out." },

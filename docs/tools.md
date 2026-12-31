@@ -11,7 +11,7 @@ The MCP server gives Claude Code or Antigravity CLI (`agy`) eleven tools.
 | --- | --- |
 | `delegate(task, repo, agent?, mode?, base?, commit?, model?, effort?, max_credits?, max_budget_usd?, timeout_min?, ticket?, allow_tools?, wait_seconds?)` | starts one job and returns its id; with `wait_seconds` it waits and includes the result if the job ended in time |
 | `fan_out(jobs[])` | starts up to 40 jobs (possibly targeting different agents), each with delegate's fields; all are checked before any is submitted |
-| `wait(job_ids[], timeout_s?)` | returns when every job has ended or the time is up, with each job's state |
+| `wait(job_ids[], timeout_s?)` | returns when every job has ended or the time is up, with each job's state (with multiple runners, a job on an offline runner is reported as `unreachable` rather than failing the whole call) |
 | `status(job_id?)` | one job, or the runner(s)' health and the recent jobs |
 | `logs(job_id, tail?)` | the end of the worker's log, the agent's last messages and its last commands |
 | `result(job_id)` | the final report, credits/cost/tokens, commits, changed files, diffstat, guards and warnings |

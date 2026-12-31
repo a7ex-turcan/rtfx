@@ -432,7 +432,50 @@ public sealed class RunnerClientTests : IDisposable
         Assert.Contains("offline-box", (string)waited["runner"]!["problem"]!);
     }
 
-    private sealed class FailingTransport(IRunnerTransport? inner, bool failAll = false, bool failUpload = false) : IRunnerTransport
+    [Fact]
+    public async Task Wait_preserves_done_job_in_group_when_later_status_download_on_same_runner_throws()
+    {
+        using var secondary = new FakeRunner();
+        _runner.Heartbeat(TimeSpan.Zero, agents: ["agy"]);
+        secondary.Heartbeat(TimeSpan.Zero, agents: ["copilot"]);
+        secondary.Write("index.json", new JsonObject
+        {
+            ["jobs"] = new JsonArray(new JsonObject { ["id"] = "remote-done", ["state"] = "done" }),
+        });
+
+        var localTarget = new AgentTarget(".", _runner.Root.Replace('\\', '/'), null);
+        var remoteTarget = new AgentTarget("flaky-box", secondary.Root.Replace('\\', '/'), "test-model");
+        var config = new RtfxConfig(
+            RemoteHost: ".",
+            RemoteRoot: _runner.Root.Replace('\\', '/'),
+            LocalRepos: _runner.Repos,
+            Cache: _runner.Config.Cache,
+            DefaultModel: "test-model",
+            DefaultAgent: "agy",
+            Agents: new Dictionary<string, AgentTarget> { ["copilot"] = remoteTarget });
+
+        foreach (var id in new[] { "remote-done", "remote-unlisted" })
+        {
+            var hintDir = Directory.CreateDirectory(Path.Combine(_runner.Config.Cache, "jobs", id)).FullName;
+            File.WriteAllText(Path.Combine(hintDir, "target.txt"), remoteTarget.TargetKey);
+        }
+
+        // index.json download succeeds (recording remote-done as 'done'), then direct status.json read for remote-unlisted throws.
+        var flakyTransport = new FailingTransport(new LocalTransport(secondary.Root, null), failPathSubstring: "remote-unlisted/status.json");
+        var client = new RunnerClient(config, [
+            new RunnerEndpoint(localTarget, new LocalTransport(_runner.Root, null), ["claude", "agy"]),
+            new RunnerEndpoint(remoteTarget, flakyTransport, ["copilot"]),
+        ]);
+
+        var waited = await client.WaitAsync(["remote-done", "remote-unlisted"], TimeSpan.FromSeconds(30), None);
+
+        Assert.False((bool)waited["all_done"]!);
+        Assert.Equal(1, (int)waited["still_going"]!);
+        Assert.Equal("done", (string?)waited["jobs"]![0]!["state"]);
+        Assert.Equal("unreachable", (string?)waited["jobs"]![1]!["state"]);
+    }
+
+    private sealed class FailingTransport(IRunnerTransport? inner, bool failAll = false, bool failUpload = false, string? failPathSubstring = null) : IRunnerTransport
     {
         public int DownloadCalls { get; private set; }
 
@@ -445,7 +488,12 @@ public sealed class RunnerClientTests : IDisposable
         public Task<bool> DownloadAsync(string relative, string localPath, CancellationToken cancellationToken)
         {
             DownloadCalls++;
-            return failAll ? throw new RunnerUnreachableException("cannot reach offline-box") : inner!.DownloadAsync(relative, localPath, cancellationToken);
+            if (failAll || (failPathSubstring is not null && relative.Contains(failPathSubstring, StringComparison.Ordinal)))
+            {
+                throw new RunnerUnreachableException("cannot reach offline-box");
+            }
+
+            return inner!.DownloadAsync(relative, localPath, cancellationToken);
         }
 
         public Task<string> RunScriptAsync(string script, IReadOnlyList<string> arguments, CancellationToken cancellationToken) =>

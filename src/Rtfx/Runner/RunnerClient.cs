@@ -479,16 +479,23 @@ public sealed partial class RunnerClient
                         endpointErrors[endpoint.Target.TargetKey] = ex;
                         foreach (var id in group)
                         {
-                            if (states.TryGetValue(id, out var prior) && !IsTerminal(prior))
+                            if (states.TryGetValue(id, out var prior))
                             {
-                                var updated = (JsonObject)prior.DeepClone();
-                                updated["error"] = ex.Message;
-                                states[id] = updated;
+                                if (IsTerminal(prior))
+                                {
+                                    continue;
+                                }
+
+                                if (Json.Text(prior["state"]) != "unknown")
+                                {
+                                    var updated = (JsonObject)prior.DeepClone();
+                                    updated["error"] = ex.Message;
+                                    states[id] = updated;
+                                    continue;
+                                }
                             }
-                            else
-                            {
-                                states[id] = new JsonObject { ["job_id"] = id, ["state"] = "unreachable", ["error"] = ex.Message };
-                            }
+
+                            states[id] = new JsonObject { ["job_id"] = id, ["state"] = "unreachable", ["error"] = ex.Message };
                         }
                     }
                 }
