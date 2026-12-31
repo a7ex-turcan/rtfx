@@ -240,12 +240,18 @@ Rules:
         if ($agyAllow.Count -gt 0) { $permissions['allow'] = @($agyAllow) }
         $permissions['deny'] = @('write_file(*)') + @($agyDeny)
       }
+      $agyGlobalMcp = @(Get-AgyEnabledMcpServers)
+      if ($agyGlobalMcp.Count -gt 0) {
+        Add-LogLine $log "enabled global agy MCP servers (tool calls denied via mcp(*)): $($agyGlobalMcp -join ', ')"
+        $extra.warnings += "agy has no per-session flag to stop global MCP servers from starting; enabled in ~/.gemini/config/mcp_config.json: $($agyGlobalMcp -join ', ') (tool calls denied via mcp(*))"
+      }
       $settingsFile = Join-Path $JobDir 'agy-settings.json'
       Write-JsonFile $settingsFile ([ordered]@{
         agentMode               = ''
         toolPermission          = $toolPermission
         artifactReviewPolicy    = 'always-proceed'
         allowNonWorkspaceAccess = $false
+        hooks                   = @{}
         permissions             = $permissions
       })
       $agyArgs = @(

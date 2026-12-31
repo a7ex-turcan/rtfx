@@ -26,7 +26,20 @@ $mutex = [Threading.Mutex]::new($false, "Global\rtfx-runner-$rootHash")
 try { $held = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $held = $true }
 if (-not $held) { exit 0 }
 
-$config = Get-RtfxConfig $Root
+function Write-RunnerLog([string]$Message) {
+  if ((Test-Path -LiteralPath $runnerLog) -and (Get-Item -LiteralPath $runnerLog).Length -gt 5MB) {
+    Move-Item -LiteralPath $runnerLog -Destination "$runnerLog.1" -Force
+  }
+  Add-LogLine $runnerLog $Message
+}
+
+try {
+  $config = Get-RtfxConfig $Root
+}
+catch {
+  Write-RunnerLog "startup failed: $($_.Exception.Message)"
+  throw
+}
 $pwsh = (Get-Process -Id $PID).Path
 $finished = @{}
 $started = $false
@@ -35,13 +48,6 @@ $cleanupRetry = @{}
 $lastListing = $null
 $modelsProcesses = @{}
 $modelsStarted = @{}
-
-function Write-RunnerLog([string]$Message) {
-  if ((Test-Path -LiteralPath $runnerLog) -and (Get-Item -LiteralPath $runnerLog).Length -gt 5MB) {
-    Move-Item -LiteralPath $runnerLog -Destination "$runnerLog.1" -Force
-  }
-  Add-LogLine $runnerLog $Message
-}
 
 # Ends a job from the outside: kill its process tree, then write the result. A write job that was
 # stopped keeps what it had done: its work is gathered the same way as when it finishes on its own.

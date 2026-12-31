@@ -64,11 +64,6 @@ public sealed partial class RunnerClient
 
     private RunnerEndpoint EndpointForAgent(string agent)
     {
-        if (_endpoints.Count == 1)
-        {
-            return _endpoints[0];
-        }
-
         var key = _config.TargetFor(agent).TargetKey;
         return _byKey.TryGetValue(key, out var endpoint) ? endpoint : _endpoints[0];
     }
@@ -425,38 +420,89 @@ public sealed partial class RunnerClient
         var idEndpoints = new Dictionary<string, RunnerEndpoint>();
         while (true)
         {
+            var resolveErrors = new Dictionary<string, RunnerException>();
+            var endpointErrors = new Dictionary<string, RunnerException>(StringComparer.OrdinalIgnoreCase);
             var pending = ids.Where(id => !states.TryGetValue(id, out var known) || !IsTerminal(known)).ToList();
             if (pending.Count > 0)
             {
+                var resolvable = new List<string>();
                 foreach (var id in pending)
                 {
                     if (!idEndpoints.ContainsKey(id))
                     {
-                        idEndpoints[id] = await ResolveEndpointAsync(id, cancellationToken).ConfigureAwait(false);
+                        try
+                        {
+                            idEndpoints[id] = await ResolveEndpointAsync(id, cancellationToken).ConfigureAwait(false);
+                        }
+                        catch (RunnerException ex)
+                        {
+                            if (_endpoints.Count == 1)
+                            {
+                                throw;
+                            }
+
+                            resolveErrors[id] = ex;
+                            states[id] = new JsonObject { ["job_id"] = id, ["state"] = "unreachable", ["error"] = ex.Message };
+                            continue;
+                        }
                     }
+
+                    resolvable.Add(id);
                 }
 
-                foreach (var group in pending.GroupBy(id => idEndpoints[id].Target.TargetKey, StringComparer.OrdinalIgnoreCase))
+                foreach (var group in resolvable.GroupBy(id => idEndpoints[id].Target.TargetKey, StringComparer.OrdinalIgnoreCase))
                 {
                     var endpoint = idEndpoints[group.First()];
-                    // The index answers for every job on this runner in one download. It trails by a few
-                    // seconds, and a job submitted a moment ago may not be in it yet, so a job it does
-                    // not list is asked for directly.
-                    var index = await IndexAsync(endpoint, cancellationToken).ConfigureAwait(false);
-                    foreach (var id in group)
+                    try
                     {
-                        var listed = index.OfType<JsonObject>().FirstOrDefault(job => Json.Text(job["id"]) == id);
-                        listed ??= await ReadJsonAsync(endpoint, $"jobs/{id}/status.json", cancellationToken).ConfigureAwait(false);
+                        // The index answers for every job on this runner in one download. It trails by a few
+                        // seconds, and a job submitted a moment ago may not be in it yet, so a job it does
+                        // not list is asked for directly.
+                        var index = await IndexAsync(endpoint, cancellationToken).ConfigureAwait(false);
+                        foreach (var id in group)
+                        {
+                            var listed = index.OfType<JsonObject>().FirstOrDefault(job => Json.Text(job["id"]) == id);
+                            listed ??= await ReadJsonAsync(endpoint, $"jobs/{id}/status.json", cancellationToken).ConfigureAwait(false);
 
-                        states[id] = listed is null
-                            ? new JsonObject { ["job_id"] = id, ["state"] = "unknown", ["error"] = "the runner has no job with this id" }
-                            : Summary(id, listed);
+                            states[id] = listed is null
+                                ? new JsonObject { ["job_id"] = id, ["state"] = "unknown", ["error"] = "the runner has no job with this id" }
+                                : Summary(id, listed);
+                        }
+                    }
+                    catch (RunnerException ex)
+                    {
+                        if (_endpoints.Count == 1)
+                        {
+                            throw;
+                        }
+
+                        endpointErrors[endpoint.Target.TargetKey] = ex;
+                        foreach (var id in group)
+                        {
+                            if (states.TryGetValue(id, out var prior) && !IsTerminal(prior))
+                            {
+                                var updated = (JsonObject)prior.DeepClone();
+                                updated["error"] = ex.Message;
+                                states[id] = updated;
+                            }
+                            else
+                            {
+                                states[id] = new JsonObject { ["job_id"] = id, ["state"] = "unreachable", ["error"] = ex.Message };
+                            }
+                        }
                     }
                 }
             }
 
             var open = states.Values.Count(state => !IsTerminal(state) && Json.Text(state["state"]) != "unknown");
-            if (open == 0 || DateTime.UtcNow >= deadline)
+            var reachableOpen = ids.Count(id =>
+                states.TryGetValue(id, out var state)
+                && !IsTerminal(state)
+                && Json.Text(state["state"]) != "unknown"
+                && !resolveErrors.ContainsKey(id)
+                && (!idEndpoints.TryGetValue(id, out var ep) || !endpointErrors.ContainsKey(ep.Target.TargetKey)));
+
+            if (reachableOpen == 0 || DateTime.UtcNow >= deadline)
             {
                 var result = new JsonObject
                 {
@@ -467,35 +513,53 @@ public sealed partial class RunnerClient
                 if (open > 0)
                 {
                     var openEndpoints = ids
-                        .Where(id => !IsTerminal(states[id]) && Json.Text(states[id]["state"]) != "unknown")
-                        .Select(id => idEndpoints.TryGetValue(id, out var ep) ? ep : DefaultEndpoint)
+                        .Where(id => !IsTerminal(states[id]) && Json.Text(states[id]["state"]) != "unknown" && idEndpoints.ContainsKey(id))
+                        .Select(id => idEndpoints[id])
                         .DistinctBy(ep => ep.Target.TargetKey, StringComparer.OrdinalIgnoreCase)
                         .ToList();
 
-                    if (openEndpoints.Count == 1)
+                    var down = new List<JsonObject>();
+                    foreach (var ep in openEndpoints)
                     {
-                        var health = await HealthAsync(openEndpoints[0], cancellationToken).ConfigureAwait(false);
-                        if (health["running"]?.GetValue<bool>() != true)
+                        if (endpointErrors.TryGetValue(ep.Target.TargetKey, out var pollErr))
                         {
-                            result["runner"] = health;
+                            down.Add(new JsonObject
+                            {
+                                ["host"] = ep.Target.RemoteHost,
+                                ["root"] = ep.Target.RemoteRoot,
+                                ["running"] = false,
+                                ["problem"] = pollErr.Message,
+                            });
+                            continue;
                         }
-                    }
-                    else
-                    {
-                        var down = new JsonArray();
-                        foreach (var ep in openEndpoints)
+
+                        try
                         {
                             var health = await HealthAsync(ep, cancellationToken).ConfigureAwait(false);
                             if (health["running"]?.GetValue<bool>() != true)
                             {
-                                down.Add((JsonNode)health);
+                                down.Add(health);
                             }
                         }
-
-                        if (down.Count > 0)
+                        catch (RunnerException ex)
                         {
-                            result["runners"] = down;
+                            down.Add(new JsonObject
+                            {
+                                ["host"] = ep.Target.RemoteHost,
+                                ["root"] = ep.Target.RemoteRoot,
+                                ["running"] = false,
+                                ["problem"] = ex.Message,
+                            });
                         }
+                    }
+
+                    if (down.Count == 1)
+                    {
+                        result["runner"] = down[0];
+                    }
+                    else if (down.Count > 1)
+                    {
+                        result["runners"] = Json.Array(down);
                     }
                 }
 

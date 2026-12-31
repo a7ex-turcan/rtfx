@@ -108,10 +108,13 @@ try {
   $teamPassword = 'smoke-team-pass-5528'
   $env:TEAM_FEED_USER = 'team-user'
   $env:TEAM_FEED_PASS = $teamPassword
-  # A Copilot home of our own, so the test never reads the real user's MCP configuration.
+  # A Copilot home and an agy Gemini home of our own, so the test never reads the real user's MCP configs.
   $env:COPILOT_HOME = Join-Path $work 'copilot-home'
   New-Item -ItemType Directory -Force $env:COPILOT_HOME | Out-Null
   Set-Content -LiteralPath (Join-Path $env:COPILOT_HOME 'mcp-config.json') -Value '{ "mcpServers": { "mine": { "command": "z" } } }'
+  $env:AGY_GEMINI_HOME = Join-Path $work 'agy-gemini-home'
+  New-Item -ItemType Directory -Force (Join-Path $env:AGY_GEMINI_HOME 'config') | Out-Null
+  Set-Content -LiteralPath (Join-Path $env:AGY_GEMINI_HOME 'config\mcp_config.json') -Value '{ "mcpServers": { "global-mcp": { "command": "x" }, "disabled-mcp": { "command": "y", "disabled": true } } }'
   # The client scripts talk to this runner root as a local folder instead of over scp.
   $env:RTFX_HOST = '.'
   $env:RTFX_ROOT = $root
@@ -512,9 +515,27 @@ try {
   $cf = Result 'claude-fail'
   Check 'claude: a failing run is reported' ($cf.state -eq 'failed' -and $cf.error -like '*claude exited 3*asked to fail*') $cf.error
   $aa = Result 'agy-args'
-  Check 'agy: runs with --no-server, --disable-slash-commands and settings locking down mcp/write/push' ($aa.state -eq 'done' -and $aa.finalMessage -like '*--no-server*' -and $aa.finalMessage -like '*--disable-slash-commands*' -and $aa.finalMessage -like '*write_file(*)*' -and $aa.finalMessage -like '*mcp(*)*' -and $aa.finalMessage -like '*command(git push)*' -and $aa.finalMessage -like '*command(cargo test)*') $aa.finalMessage
+  Check 'agy: runs with --no-server, --disable-slash-commands and settings locking down mcp/write/push/hooks' ($aa.state -eq 'done' -and $aa.finalMessage -like '*--no-server*' -and $aa.finalMessage -like '*--disable-slash-commands*' -and $aa.finalMessage -like '*"hooks": {}*' -and $aa.finalMessage -like '*write_file(*)*' -and $aa.finalMessage -like '*mcp(*)*' -and $aa.finalMessage -like '*command(git push)*' -and $aa.finalMessage -like '*command(cargo test)*') $aa.finalMessage
+  Check 'agy: warns about enabled global MCP servers and ignores disabled ones' ((($aa.warnings -join ' ') -like '*global-mcp*') -and (($aa.warnings -join ' ') -notlike '*disabled-mcp*')) ($aa.warnings -join ' | ')
   $af = Result 'agy-fail'
   Check 'agy: a failing run is reported' ($af.state -eq 'failed' -and $af.error -like '*agy exited 4*asked to fail*') $af.error
+
+  # client/fetch.ps1 on a same-machine shared checkout: skips git fetch when branch is already at head, removes worktree, keeps branch
+  [void](Client 'submit' @('-Repo', 'demo', '-Task', 'FAKE:write', '-Model', 'fake-model', '-Id', 'write-same'))
+  [void](Client 'wait' @('-Id', 'write-same', '-PollSeconds', '1', '-TimeoutMin', '2'))
+  $sameRes = Result 'write-same'
+  $sameFetch = Client 'fetch' @('-Id', 'write-same', '-Target', $demo)
+  Check 'client fetch: succeeds on same-machine shared checkout, removes worktree and keeps branch' ($sameFetch.code -eq 0 -and $sameFetch.json.alreadyHad -eq $true -and (Wait-Until { -not (Test-Path -LiteralPath (Join-Path $root 'wt\write-same')) } 30) -and ((git -C $demo rev-parse 'rtfx/write-same' 2>$null) -eq $sameRes.headCommit)) $sameFetch.text
+  git -C $demo branch -D 'rtfx/write-same' *> $null
+
+  # Runner startup config error is logged to runner.log before exiting
+  $badAgentRoot = Join-Path $work 'bad-agent-root'
+  New-Item -ItemType Directory -Force $badAgentRoot | Out-Null
+  Set-Content -LiteralPath (Join-Path $badAgentRoot 'config.json') -Value '{ "agents": ["claude", "agy"] }'
+  $badProc = Start-Process -FilePath $pwsh -WindowStyle Hidden -PassThru -ArgumentList "-NoProfile -File `"$runnerDir\runner.ps1`" -Root `"$badAgentRoot`""
+  [void]$badProc.WaitForExit(15000)
+  $badLog = if (Test-Path -LiteralPath (Join-Path $badAgentRoot 'runner.log')) { Get-Content -LiteralPath (Join-Path $badAgentRoot 'runner.log') -Raw } else { '' }
+  Check 'runner logs startup config errors (e.g. defaultAgent not in agents) to runner.log' ($badProc.ExitCode -ne 0 -and $badLog -like '*startup failed*defaultAgent*') $badLog
 
   $agyList = Client 'models' @('-Agent', 'agy', '-TimeoutMin', '2')
   Check 'client models -Agent agy returns the agy catalog' ($agyList.code -eq 0 -and $agyList.json.agent -eq 'agy' -and $agyList.json.count -eq 2) $agyList.text
@@ -555,7 +576,7 @@ finally {
   if ($runner -and -not $runner.HasExited) { taskkill.exe /PID $runner.Id /T /F *> $null }
   Get-CimInstance Win32_Process -Filter "Name='pwsh.exe'" | Where-Object { $_.CommandLine -like '*rtfx-fake-child*' } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-  foreach ($name in $secretNames + 'COPILOT_HOME', 'RTFX_HOST', 'RTFX_ROOT', 'RTFX_CACHE', 'RTFX_LOCAL_REPOS', 'RTFX_RUNNER_SCRIPTS', 'RTFX_DEFAULT_MODEL') { Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue }
+  foreach ($name in $secretNames + 'COPILOT_HOME', 'AGY_GEMINI_HOME', 'RTFX_HOST', 'RTFX_ROOT', 'RTFX_CACHE', 'RTFX_LOCAL_REPOS', 'RTFX_RUNNER_SCRIPTS', 'RTFX_DEFAULT_MODEL') { Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue }
   if ($Keep) { "kept $work" }
   else { Start-Sleep -Seconds 1; Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
 }

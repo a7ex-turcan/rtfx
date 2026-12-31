@@ -128,12 +128,11 @@ public sealed class RtfxConfigTests : IDisposable
     }
 
     [Fact]
-    public void Agents_without_top_level_remoteHost_only_configures_those_agents()
+    public void Agents_without_top_level_remoteHost_keeps_documented_default_agent_and_worker()
     {
         var file = File("""
             {
               "agents": {
-                "claude": { "remoteHost": ".", "remoteRoot": "C:/rtfx-local" },
                 "agy": { "remoteHost": ".", "remoteRoot": "C:/rtfx-local" }
               }
             }
@@ -141,11 +140,12 @@ public sealed class RtfxConfigTests : IDisposable
 
         var config = RtfxConfig.FromEnvironment(Environment(), file);
 
-        Assert.Equal("claude", config.DefaultAgent);
+        Assert.Equal("copilot", config.DefaultAgent);
+        Assert.Equal("rtfx-worker", config.TargetFor("copilot").RemoteHost);
+        Assert.Equal(".", config.TargetFor("agy").RemoteHost);
         var targets = config.DistinctTargets();
-        Assert.Single(targets);
-        Assert.Equal(".", targets[0].Target.RemoteHost);
-        Assert.Equal(["claude", "agy"], targets[0].Agents);
-        Assert.Throws<InvalidRequestException>(() => config.TargetFor("copilot"));
+        Assert.Equal(2, targets.Count);
+        Assert.Equal(["copilot", "claude"], targets[0].Agents);
+        Assert.Equal(["agy"], targets[1].Agents);
     }
 }

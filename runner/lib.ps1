@@ -577,6 +577,26 @@ function Get-McpServerNames([string]$Worktree) {
   return @($names)
 }
 
+# Names of enabled global MCP servers that Antigravity CLI loads from ~/.gemini/config/mcp_config.json.
+# Workspace .agents/mcp_config.json is hidden by hidePaths, but agy currently has no per-session flag
+# to skip global MCP servers (only permissions.deny mcp(*) blocks their tool calls).
+function Get-AgyEnabledMcpServers {
+  $geminiHome = if ($env:AGY_GEMINI_HOME) { $env:AGY_GEMINI_HOME } else { Join-Path $HOME '.gemini' }
+  $file = Join-Path $geminiHome 'config\mcp_config.json'
+  if (-not (Test-Path -LiteralPath $file)) { return @() }
+  try { $document = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json -AsHashtable }
+  catch { return @() }
+  $names = [Collections.Generic.List[string]]::new()
+  if ($document -is [Collections.IDictionary] -and $document.mcpServers -is [Collections.IDictionary]) {
+    foreach ($name in $document.mcpServers.Keys) {
+      $entry = $document.mcpServers[$name]
+      if ($entry -is [Collections.IDictionary] -and $entry.disabled -eq $true) { continue }
+      if ($name -notin $names) { $names.Add([string]$name) }
+    }
+  }
+  return @($names | Sort-Object)
+}
+
 # Resolves a job's agent when job.json omits it: job.json -> status.json -> runner config's defaultAgent -> copilot.
 function Resolve-JobAgent([string]$JobDir, $Job, $Status) {
   if ($Job -is [Collections.IDictionary] -and $Job.agent) { return [string]$Job.agent }
@@ -742,6 +762,18 @@ function Get-AgyOutcome([string]$JobDir) {
               if (-not $stepText.ContainsKey($idx)) { $stepText[$idx] = [Text.StringBuilder]::new() }
               [void]$stepText[$idx].Append($su.text_delta)
               $lastStep = $idx
+            }
+            elseif ($su -is [Collections.IDictionary] -and $su.step_type -eq 'tool' -and $su.state -eq 'DONE') {
+              $toolName = [string]$su.tool_name
+              if ($toolName -eq 'call_mcp_tool' -or $toolName -like 'mcp__*') {
+                $srv = $toolName
+                if ($su.tool_info -is [Collections.IDictionary] -and $su.tool_info.parameters -is [Collections.IDictionary]) {
+                  $p = $su.tool_info.parameters
+                  if ($p.ServerName) { $srv = [string]$p.ServerName }
+                  elseif ($p.server_name) { $srv = [string]$p.server_name }
+                }
+                if ($srv -and $srv -notin $outcome.mcpConnected) { $outcome.mcpConnected += $srv }
+              }
             }
           }
           'result' {

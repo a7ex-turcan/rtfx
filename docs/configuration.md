@@ -31,8 +31,8 @@ leaves it alone:
 Each entry in `agents` (`copilot`, `claude`, `agy`) is optional and may set `remoteHost`,
 `remoteRoot`, `defaultModel`, or `runnerScripts`. Any omitted field inherits the top-level setting
 (for `claude` and `agy`, an omitted `defaultModel` lets the worker CLI pick its own default). If
-`agents` is specified without a top-level `remoteHost` (and without `RTFX_HOST`), only the agents
-listed under `agents` are configured, so rtfx does not try to reach `rtfx-worker`. Setting
+you want every agent to use a local runner without a remote `rtfx-worker`, set `"remoteHost": "."`
+at the top level (along with `defaultAgent` if you want something other than `copilot`). Setting
 `remoteHost` to `"."` talks directly to a runner installed locally on this machine without ssh —
 useful for delegating between Claude Code and `agy` on the same box (when a local runner shares
 `localRepos`, `fetch` removes only the temporary worktree and keeps the job's branch).
@@ -86,8 +86,8 @@ the defaults at the top of `runner\lib.ps1`.
 | setting | default | meaning |
 | --- | --- | --- |
 | `reposRoot` | `%USERPROFILE%\source\repos` | the folder holding the worker's checkouts; a job's `repo` is a folder name in it |
-| `defaultAgent` | `copilot` | which agent runs a `job.json` that names none (`copilot`, `claude` or `agy`) |
-| `agents` | `["copilot", "claude", "agy"]` | which agents this runner accepts (reported in `heartbeat.json`) |
+| `defaultAgent` | `copilot` | which agent runs a `job.json` that names none (`copilot`, `claude` or `agy`); must be one of `agents` |
+| `agents` | `["copilot", "claude", "agy"]` | which agents this runner accepts (reported in `heartbeat.json`); if you omit `copilot`, also set `defaultAgent` to one of the listed agents |
 | `copilot` | `copilot` | the Copilot CLI command |
 | `claude` | `claude` | the Claude Code CLI command |
 | `agy` | `agy` | the Antigravity CLI command |

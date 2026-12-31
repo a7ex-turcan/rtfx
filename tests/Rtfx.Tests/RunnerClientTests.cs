@@ -394,6 +394,44 @@ public sealed class RunnerClientTests : IDisposable
         Assert.False(File.Exists(Path.Combine(_runner.Config.Cache, "escape", "target.txt")));
     }
 
+    [Fact]
+    public async Task Wait_across_two_runners_returns_healthy_jobs_when_one_runner_is_unreachable()
+    {
+        _runner.Heartbeat(TimeSpan.Zero, agents: ["claude", "agy"]);
+        _runner.Status("local-done", "done");
+
+        var localTarget = new AgentTarget(".", _runner.Root.Replace('\\', '/'), null);
+        var downTarget = new AgentTarget("offline-box", "C:/rtfx", "test-model");
+        var config = new RtfxConfig(
+            RemoteHost: ".",
+            RemoteRoot: _runner.Root.Replace('\\', '/'),
+            LocalRepos: _runner.Repos,
+            Cache: _runner.Config.Cache,
+            DefaultModel: "test-model",
+            DefaultAgent: "agy",
+            Agents: new Dictionary<string, AgentTarget> { ["copilot"] = downTarget });
+
+        // Pre-seed routing hint for the remote job (as if fan_out submitted both before the worker went offline).
+        var hintDir = Directory.CreateDirectory(Path.Combine(_runner.Config.Cache, "jobs", "remote-job")).FullName;
+        File.WriteAllText(Path.Combine(hintDir, "target.txt"), downTarget.TargetKey);
+
+        var downTransport = new FailingTransport(null, failAll: true);
+        var client = new RunnerClient(config, [
+            new RunnerEndpoint(localTarget, new LocalTransport(_runner.Root, null), ["claude", "agy"]),
+            new RunnerEndpoint(downTarget, downTransport, ["copilot"]),
+        ]);
+
+        var waited = await client.WaitAsync(["local-done", "remote-job"], TimeSpan.FromSeconds(30), None);
+
+        Assert.False((bool)waited["all_done"]!);
+        Assert.Equal(1, (int)waited["still_going"]!);
+        Assert.Equal("done", (string?)waited["jobs"]![0]!["state"]);
+        Assert.Equal("unreachable", (string?)waited["jobs"]![1]!["state"]);
+        Assert.Contains("offline-box", (string)waited["jobs"]![1]!["error"]!);
+        Assert.False((bool)waited["runner"]!["running"]!);
+        Assert.Contains("offline-box", (string)waited["runner"]!["problem"]!);
+    }
+
     private sealed class FailingTransport(IRunnerTransport? inner, bool failAll = false, bool failUpload = false) : IRunnerTransport
     {
         public int DownloadCalls { get; private set; }

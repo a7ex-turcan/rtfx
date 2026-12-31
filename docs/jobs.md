@@ -47,11 +47,16 @@ Any job that spent nine tenths or more of its credit cap is flagged: `nearCredit
 - The exception to the strip is NuGet: for each source in the repository's `Nuget.config` whose
   host is a private feed, the worker sets `NuGetPackageSourceCredentials_<source name>` for the
   job. See [Private NuGet feeds](configuration.md#private-nuget-feeds).
-- No MCP server runs: Copilot switches off configured servers by name and denies their tools;
-  Claude runs with `--safe-mode --restricted --strict-mcp-config --disable-slash-commands`
-  (confining file tools to the worktree and ignoring user/project/local settings); `agy` runs with
-  `--no-server --disable-slash-commands` and a per-job `--settings` file denying `mcp(*)`,
-  `read_url(*)` and `execute_url(*)` with `allowNonWorkspaceAccess: false`.
+- MCP servers are blocked from running or being called: Copilot switches off configured user and
+  repo servers by name and denies their tools; Claude runs with
+  `--safe-mode --restricted --strict-mcp-config --disable-slash-commands` (starting no user or repo
+  MCP servers, plugins or hooks, confining file tools to the worktree, and ignoring user/project/local
+  settings); `agy` hides workspace `.agents/mcp_config.json` (`hidePaths`), runs with
+  `--no-server --disable-slash-commands`, clears `hooks`, sets `allowNonWorkspaceAccess: false`,
+  and denies `mcp(*)`, `read_url(*)` and `execute_url(*)` in its per-job `--settings` file. Because
+  `agy` currently has no per-session flag to skip global `~/.gemini/config/mcp_config.json`, any
+  enabled global servers there may still start (with all their tool calls denied), and `result.json`
+  warns when enabled global servers are configured.
 - It does not see the repository's skills, commands, agents, hooks and settings for coding agents,
   nor its MCP server lists (`hidePaths`). Those are another agent's workflows. The worker marks the
   files skip-worktree and deletes them from the worktree, so git reports nothing and a write job's
