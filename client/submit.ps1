@@ -2,6 +2,8 @@
   Submits a job to the runner and prints its id. The brief comes from -TaskFile or -Task.
 
     pwsh -NoProfile -File client\submit.ps1 -Repo my-repo -Mode read -Task 'What does the README cover?'
+    pwsh -NoProfile -File client\submit.ps1 -Repo my-repo -Agent agy -TaskFile brief.md -Ticket ABC-123
+    pwsh -NoProfile -File client\submit.ps1 -Repo my-repo -Agent claude -TaskFile brief.md -MaxBudgetUsd 5
     pwsh -NoProfile -File client\submit.ps1 -Repo my-repo -TaskFile brief.md -Ticket ABC-123 -MaxCredits 60
 
   A write job commits as the person who asked for it. That identity is -GitName and -GitEmail, or
@@ -11,11 +13,13 @@ param(
   [Parameter(Mandatory)][string]$Repo,
   [string]$TaskFile,
   [string]$Task,
+  [ValidateSet('copilot', 'claude', 'agy')][string]$Agent,
   [ValidateSet('read', 'write')][string]$Mode = 'write',
   [string]$Base,
   [string]$Model,
   [string]$Effort,
   [int]$MaxCredits,
+  [double]$MaxBudgetUsd,
   [double]$TimeoutMin,
   [string]$Ticket,
   [string]$Branch,
@@ -36,10 +40,12 @@ $brief = if ($TaskFile) { Get-Content -LiteralPath $TaskFile -Raw } else { $Task
 if (-not $brief -or -not $brief.Trim()) { throw 'the brief is empty: give -TaskFile or -Task' }
 
 $job = [ordered]@{ id = $Id; repo = $Repo; mode = $Mode }
+if ($Agent) { $job.agent = $Agent }
 if ($Base) { $job.base = $Base }
 if ($Model) { $job.model = $Model }
 if ($Effort) { $job.effort = $Effort }
 if ($MaxCredits) { $job.maxCredits = $MaxCredits }
+if ($MaxBudgetUsd) { $job.maxBudgetUsd = $MaxBudgetUsd }
 if ($TimeoutMin) { $job.timeoutMin = $TimeoutMin }
 if ($AllowTools) { $job.allowTools = @($AllowTools) }
 if ($Mode -eq 'write') {
@@ -76,4 +82,6 @@ $beat = Get-RunnerHeartbeat $config
 if (-not $beat) { Write-Warning 'the runner has no heartbeat: the job is queued, but nothing will pick it up until the runner is started' }
 elseif ($beat.ageSec -gt 120) { Write-Warning "the runner's last heartbeat is $($beat.ageSec) s old: the job is queued, but the runner looks stopped" }
 
-[ordered]@{ id = $Id; repo = $Repo; mode = $Mode; state = 'queued' } | ConvertTo-Json
+$summary = [ordered]@{ id = $Id; repo = $Repo; mode = $Mode; state = 'queued' }
+if ($Agent) { $summary.agent = $Agent }
+$summary | ConvertTo-Json

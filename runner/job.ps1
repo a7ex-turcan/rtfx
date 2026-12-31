@@ -1,9 +1,9 @@
 <#
-  One worker per job, started by runner.ps1. It strips the environment, makes a worktree, runs Copilot
-  in it and writes result.json. A read job gets a detached worktree that is thrown away afterwards.
-  A write job gets a branch of its own; what it commits comes back as result.bundle, and the worktree
-  stays until the bundle has been fetched. The runner owns cancel and timeout: it kills this process
-  tree and finishes the job itself.
+  One worker per job, started by runner.ps1. It strips the environment, makes a worktree, runs the
+  configured coding agent (copilot, claude or agy) in it and writes result.json. A read job gets a
+  detached worktree that is thrown away afterwards. A write job gets a branch of its own; what it
+  commits comes back as result.bundle, and the worktree stays until the bundle has been fetched.
+  The runner owns cancel and timeout: it kills this process tree and finishes the job itself.
 #>
 param(
   [Parameter(Mandatory)][string]$Root,
@@ -18,7 +18,7 @@ $worktreeRoot = Join-Path $Root 'wt'
 $worktree = Join-Path $worktreeRoot (Split-Path $JobDir -Leaf)
 $job = $null
 $taskName = $null
-$ranCopilot = $false
+$ranAgent = $false
 $extra = @{ warnings = @() }
 
 function Add-Work([hashtable]$Work) {
@@ -88,8 +88,10 @@ try {
   $extra.warnings += @($feeds.warnings)
   Add-LogLine $log "package feeds given credentials: $(@($feeds.sources | ForEach-Object { "$_ (from $($feeds.accounts[$_]))" }) -join ', ')"
 
-  # The MCP servers are named before their config files go out of sight.
-  $extra.mcpDisabled = @(Get-McpServerNames $worktree)
+  # For Copilot, the MCP servers are named before their config files go out of sight so each can be
+  # switched off by name. Claude and agy disable MCPs globally through CLI flags/settings.
+  if ($job.agent -eq 'copilot') { $extra.mcpDisabled = @(Get-McpServerNames $worktree) }
+  else { $extra.mcpDisabled = @() }
   $extra.hiddenFiles = Hide-WorktreePaths $worktree @($config.hidePaths)
   Add-LogLine $log "hid $($extra.hiddenFiles) tracked files from the job ($(@($config.hidePaths) -join ', '))"
 
@@ -117,7 +119,7 @@ $common
 Your working directory is a checkout of the repository $($job.repo) on a new branch, $($job.branch), cut from $startName. Work only inside this directory.
 
 Rules:
-- Before you change anything, read and follow the repository's conventions: CLAUDE.md at the root and in each folder you touch, plus AGENTS.md and .github/copilot-instructions.md where they exist.
+- Before you change anything, read and follow the repository's conventions: CLAUDE.md at the root and in each folder you touch, plus AGENTS.md, GEMINI.md and .github/copilot-instructions.md where they exist.
 - $commitRule No AI attribution, no Co-authored-by trailer and no em dash anywhere in a commit message.
 - Never push. Never change remotes or git config. Stay on this branch: do not create or switch to another.
 - Do not talk to remote systems: no HTTP calls, no ssh, no issue tracker, no CI. Restoring packages for a build is fine.
@@ -126,55 +128,147 @@ Rules:
 "@
   }
   else {
+    $readExtra = if ($job.agent -eq 'copilot') {
+      "`n- Run commands plainly. A command that redirects output (2>&1, > file) or that is not a plain read, build or test needs an approval nobody is there to give, and is refused. Piping into Select-Object, Select-String, Sort-Object or Where-Object is fine."
+    } else { '' }
     $prompt = @"
 $common
 Your working directory is a throwaway checkout of the repository $($job.repo) at $startName. Work only inside it.
 
 Rules:
 - This is a read-only job: do not create, change or delete any source file, and do not commit. Building and running tests is fine; their output stays in this throwaway checkout.
-- Never push, and do not talk to remote systems. Restoring packages for a build is fine.
-- Run commands plainly. A command that redirects output (2>&1, > file) or that is not a plain read, build or test needs an approval nobody is there to give, and is refused. Piping into Select-Object, Select-String, Sort-Object or Where-Object is fine.
+- Never push, and do not talk to remote systems. Restoring packages for a build is fine.$readExtra
 - Finish with a short report: what you found, how you verified it, and what is left open.
 "@
   }
 
-  $copilotArgs = @(
-    '-C', $worktree, '-p', $prompt,
-    '--output-format', 'json',
-    '--reasoning-effort', $job.effort,
-    '--max-ai-credits', [string]$job.maxCredits,
-    '--usage-output-file', (Join-Path $JobDir 'usage.json'),
-    '--disable-builtin-mcps', '--no-ask-user', '--no-auto-update'
-  )
-  if ($job.model) { $copilotArgs += @('--model', $job.model) }
-  if ($write) {
-    # Tools only: file access stays limited to the worktree and temp, and URLs stay closed.
-    $copilotArgs += '--allow-all-tools'
-    $deny = @('memory') + @($config.denyTools)
-  }
-  else {
-    # No --allow-all-tools: under -p anything that would need approval is denied, so a read job runs
-    # what Copilot itself recognises as read-only, what the runner allows, and what the job adds.
-    foreach ($rule in @($config.readAllowTools) + @($job.allowTools)) { $copilotArgs += "--allow-tool=$rule" }
-    $deny = @('write', 'memory') + @($config.denyTools)
-  }
-  foreach ($rule in $deny) { $copilotArgs += "--deny-tool=$rule" }
-  # No MCP server runs in a job: each one is switched off, and its tools are denied in case it starts anyway.
-  foreach ($server in $extra.mcpDisabled) { $copilotArgs += @('--disable-mcp-server', $server, "--deny-tool=$server") }
-  Add-LogLine $log "MCP servers switched off: $($extra.mcpDisabled -join ', ')"
-
-  # Copilot is a node program; without this its UTF-8 output is decoded with the console code page.
+  # Node/Go CLIs emit UTF-8; without this their output is decoded with the console code page.
   [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-  Add-LogLine $log "starting copilot ($($job.mode) mode, model '$($job.model)', effort $($job.effort), cap $($job.maxCredits) credits)"
-  # Anything Copilot writes to stderr is output to keep, not a reason to stop this script.
-  $ErrorActionPreference = 'Continue'
-  $ranCopilot = $true
-  & $config.copilot @copilotArgs 2> (Join-Path $JobDir 'copilot.err') > (Join-Path $JobDir 'copilot.jsonl')
-  $extra.exitCode = $LASTEXITCODE
-  $ErrorActionPreference = 'Stop'
-  # A script standing in for Copilot runs in this process and may have moved into the worktree.
-  Set-Location -LiteralPath $Root
-  Add-LogLine $log "copilot exited $($extra.exitCode)"
+  $errFile = Join-Path $JobDir "$($job.agent).err"
+  $outFile = Join-Path $JobDir "$($job.agent).jsonl"
+
+  switch ($job.agent) {
+    'copilot' {
+      $copilotArgs = @(
+        '-C', $worktree, '-p', $prompt,
+        '--output-format', 'json',
+        '--reasoning-effort', $job.effort,
+        '--max-ai-credits', [string]$job.maxCredits,
+        '--usage-output-file', (Join-Path $JobDir 'usage.json'),
+        '--disable-builtin-mcps', '--no-ask-user', '--no-auto-update'
+      )
+      if ($job.model) { $copilotArgs += @('--model', $job.model) }
+      if ($write) {
+        # Tools only: file access stays limited to the worktree and temp, and URLs stay closed.
+        $copilotArgs += '--allow-all-tools'
+        $deny = @('memory') + @($config.denyTools)
+      }
+      else {
+        # No --allow-all-tools: under -p anything that would need approval is denied, so a read job runs
+        # what Copilot itself recognises as read-only, what the runner allows, and what the job adds.
+        foreach ($rule in @($config.readAllowTools) + @($job.allowTools)) { $copilotArgs += "--allow-tool=$rule" }
+        $deny = @('write', 'memory') + @($config.denyTools)
+      }
+      foreach ($rule in $deny) { $copilotArgs += "--deny-tool=$rule" }
+      # No MCP server runs in a job: each one is switched off, and its tools are denied in case it starts anyway.
+      foreach ($server in $extra.mcpDisabled) { $copilotArgs += @('--disable-mcp-server', $server, "--deny-tool=$server") }
+      Add-LogLine $log "MCP servers switched off: $($extra.mcpDisabled -join ', ')"
+      Add-LogLine $log "starting copilot ($($job.mode) mode, model '$($job.model)', effort $($job.effort), cap $($job.maxCredits) credits)"
+
+      $ErrorActionPreference = 'Continue'
+      $ranAgent = $true
+      & $config.copilot @copilotArgs 2> $errFile > $outFile
+      $extra.exitCode = $LASTEXITCODE
+      $ErrorActionPreference = 'Stop'
+      Set-Location -LiteralPath $Root
+    }
+
+    'claude' {
+      $denyBase = if ($null -ne $config.claudeDenyTools) { @($config.claudeDenyTools) } else { ConvertTo-ClaudeToolRules @($config.denyTools) }
+      $claudeDeny = @('WebFetch', 'WebSearch', 'EnterWorktree', 'ExitWorktree', 'CronCreate', 'RemoteTrigger') + $denyBase
+      $claudeArgs = @(
+        '--safe-mode', '--strict-mcp-config', '--disable-slash-commands', '--no-session-persistence',
+        '-p', $prompt,
+        '--output-format', 'stream-json', '--verbose',
+        '--effort', $job.effort
+      )
+      if ($job.model) { $claudeArgs += @('--model', $job.model) }
+      if ($null -ne $job.maxBudgetUsd) { $claudeArgs += @('--max-budget-usd', ([double]$job.maxBudgetUsd).ToString([Globalization.CultureInfo]::InvariantCulture)) }
+      if ($write) {
+        $claudeArgs += @('--permission-mode', 'bypassPermissions', '--allow-dangerously-skip-permissions')
+      }
+      else {
+        $claudeArgs += @('--permission-mode', 'dontAsk')
+        $claudeAllow = @('Read', 'Glob', 'Grep') + @(ConvertTo-ClaudeToolRules (@($config.readAllowTools) + @($job.allowTools)))
+        if ($claudeAllow.Count -gt 0) { $claudeArgs += @('--allowedTools') + $claudeAllow }
+        $claudeDeny = @('Edit', 'Write', 'NotebookEdit') + $claudeDeny
+      }
+      if ($claudeDeny.Count -gt 0) { $claudeArgs += @('--disallowedTools') + $claudeDeny }
+      $budgetNote = if ($null -ne $job.maxBudgetUsd) { ", cap `$$($job.maxBudgetUsd)" } else { '' }
+      Add-LogLine $log "starting claude ($($job.mode) mode, model '$($job.model)', effort $($job.effort)$budgetNote)"
+
+      $ErrorActionPreference = 'Continue'
+      $ranAgent = $true
+      Push-Location -LiteralPath $worktree
+      try {
+        # Close stdin immediately so Claude does not wait 3 seconds for piped input.
+        $null | & $config.claude @claudeArgs 2> $errFile > $outFile
+        $extra.exitCode = $LASTEXITCODE
+      }
+      finally {
+        Pop-Location
+        Set-Location -LiteralPath $Root
+      }
+      $ErrorActionPreference = 'Stop'
+    }
+
+    'agy' {
+      $denyBase = if ($null -ne $config.agyDenyTools) { @($config.agyDenyTools) } else { ConvertTo-AgyPermissionRules @($config.denyTools) }
+      $agyDeny = @('mcp(*)', 'read_url(*)', 'execute_url(*)') + $denyBase
+      $permissions = [ordered]@{}
+      if ($write) {
+        $toolPermission = 'always-proceed'
+        $permissions['deny'] = @($agyDeny)
+      }
+      else {
+        $toolPermission = 'request-review'
+        $agyAllow = @(ConvertTo-AgyPermissionRules (@($config.readAllowTools) + @($job.allowTools)))
+        if ($agyAllow.Count -gt 0) { $permissions['allow'] = @($agyAllow) }
+        $permissions['deny'] = @('write_file(*)') + @($agyDeny)
+      }
+      $settingsFile = Join-Path $JobDir 'agy-settings.json'
+      Write-JsonFile $settingsFile ([ordered]@{
+        agentMode               = ''
+        toolPermission          = $toolPermission
+        artifactReviewPolicy    = 'always-proceed'
+        allowNonWorkspaceAccess = $false
+        permissions             = $permissions
+      })
+      $agyArgs = @(
+        '--no-server', '--disable-slash-commands',
+        '--settings', $settingsFile,
+        '--effort', $job.effort,
+        '--output-format', 'stream-json',
+        '-p', $prompt
+      )
+      if ($job.model) { $agyArgs += @('--model', $job.model) }
+      Add-LogLine $log "starting agy ($($job.mode) mode, model '$($job.model)', effort $($job.effort))"
+
+      $ErrorActionPreference = 'Continue'
+      $ranAgent = $true
+      Push-Location -LiteralPath $worktree
+      try {
+        & $config.agy @agyArgs 2> $errFile > $outFile
+        $extra.exitCode = $LASTEXITCODE
+      }
+      finally {
+        Pop-Location
+        Set-Location -LiteralPath $Root
+      }
+      $ErrorActionPreference = 'Stop'
+    }
+  }
+  Add-LogLine $log "$($job.agent) exited $($extra.exitCode)"
 
   if ($write) {
     $work = Save-JobWork $job $JobDir $worktree $extra.baseCommit $taskName
@@ -187,16 +281,15 @@ Rules:
   if ($extra.exitCode -eq 0) { Complete-Job $JobDir 'done' $null $extra }
   else {
     $tail = ''
-    $errFile = Join-Path $JobDir 'copilot.err'
     if (Test-Path -LiteralPath $errFile) { $tail = ((Get-Content -LiteralPath $errFile -Tail 5) -join ' ').Trim() }
-    Complete-Job $JobDir 'failed' ("copilot exited $($extra.exitCode). $tail".Trim()) $extra
+    Complete-Job $JobDir 'failed' ("$($job.agent) exited $($extra.exitCode). $tail".Trim()) $extra
   }
 }
 catch {
   $message = $_.Exception.Message
   Add-LogLine $log "failed: $message"
   try {
-    if ($job -and $job.mode -eq 'write' -and $ranCopilot) { Add-Work (Save-JobWork $job $JobDir $worktree $extra.baseCommit $taskName) }
+    if ($job -and $job.mode -eq 'write' -and $ranAgent) { Add-Work (Save-JobWork $job $JobDir $worktree $extra.baseCommit $taskName) }
     elseif ($job) {
       [void](Remove-JobWorktree $job.repoDir $worktree $worktreeRoot)
       if ($extra.branchCreated) {

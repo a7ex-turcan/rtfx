@@ -162,4 +162,65 @@ public sealed class JobRequestTests
         Assert.False(JobRequest.IsValidId("../x"));
         Assert.False(JobRequest.IsValidId("a b"));
     }
+
+    [Fact]
+    public void Claude_and_agy_jobs_omit_copilot_credits_and_model_when_not_configured()
+    {
+        var claude = JobRequest.Parse(Job(job =>
+        {
+            job["agent"] = "claude";
+            job["max_budget_usd"] = 12.5;
+        }), Config);
+        Assert.Equal("claude", claude.Agent);
+        Assert.Null(claude.Model);
+        Assert.Null(claude.MaxCredits);
+        Assert.Equal(12.5, claude.MaxBudgetUsd);
+
+        var claudeJson = claude.ToJobJson("c1", "Dev", "dev@example.invalid");
+        Assert.Equal("claude", (string?)claudeJson["agent"]);
+        Assert.False(claudeJson.ContainsKey("maxCredits"));
+        Assert.False(claudeJson.ContainsKey("model"));
+        Assert.Equal(12.5, (double?)claudeJson["maxBudgetUsd"]);
+
+        var agy = JobRequest.Parse(Job(job =>
+        {
+            job["agent"] = "agy";
+            job["model"] = "gemini-4-neon-high";
+        }), Config);
+        Assert.Equal("agy", agy.Agent);
+        Assert.Equal("gemini-4-neon-high", agy.Model);
+        Assert.Null(agy.MaxCredits);
+        Assert.Null(agy.MaxBudgetUsd);
+
+        var agyJson = agy.ToJobJson("a1", "Dev", "dev@example.invalid");
+        Assert.Equal("agy", (string?)agyJson["agent"]);
+        Assert.Equal("gemini-4-neon-high", (string?)agyJson["model"]);
+        Assert.False(agyJson.ContainsKey("maxCredits"));
+        Assert.False(agyJson.ContainsKey("maxBudgetUsd"));
+    }
+
+    [Theory]
+    [InlineData("claude", "max_credits", 60, "only applies to copilot")]
+    [InlineData("agy", "max_credits", 60, "only applies to copilot")]
+    [InlineData("copilot", "max_budget_usd", 5, "only applies to claude")]
+    [InlineData("agy", "max_budget_usd", 5, "only applies to claude")]
+    [InlineData("claude", "max_budget_usd", 0, "above 0")]
+    [InlineData("claude", "max_budget_usd", 101, "at most 100")]
+    public void Agent_specific_budget_fields_are_enforced(string agent, string field, double value, string reason)
+    {
+        var error = Assert.Throws<InvalidRequestException>(() =>
+            JobRequest.Parse(Job(job => { job["agent"] = agent; job[field] = value; }), Config));
+        Assert.Contains(reason, error.Message);
+    }
+
+    [Theory]
+    [InlineData("claude", "none")]
+    [InlineData("claude", "minimal")]
+    [InlineData("agy", "minimal")]
+    public void Unsupported_effort_for_an_agent_is_refused(string agent, string effort)
+    {
+        var error = Assert.Throws<InvalidRequestException>(() =>
+            JobRequest.Parse(Job(job => { job["agent"] = agent; job["effort"] = effort; }), Config));
+        Assert.Contains($"for {agent}", error.Message);
+    }
 }

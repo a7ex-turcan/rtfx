@@ -6,27 +6,49 @@ Set-StrictMode -Version 1.0
 $RtfxVersion = '0.3.2'
 $RtfxTerminalStates = @('done', 'failed', 'cancelled', 'timeout')
 $RtfxIdPattern = '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'
+$RtfxAgents = @('copilot', 'claude', 'agy')
 $RtfxEfforts = @('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
+$RtfxAgentEfforts = @{
+  copilot = @('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
+  claude  = @('low', 'medium', 'high', 'xhigh', 'max')
+  agy     = @('none', 'low', 'medium', 'high', 'xhigh', 'max')
+}
 
 # ---------- config ----------
 
 function Get-RtfxConfig([string]$Root) {
   $config = @{
-    reposRoot         = Join-Path $HOME 'source\repos'
-    copilot           = 'copilot'
-    maxConcurrent     = 3
-    pollSeconds       = 3
-    defaultEffort     = 'medium'
-    defaultMaxCredits = 30
-    maxCreditsPerJob  = 200
-    defaultTimeoutMin = 45
-    maxTimeoutMin     = 240
-    worktreeDays      = 7
-    jobDays           = 14
-    janitorMinutes    = 60
-    modelsTimeoutMin  = 10
-    # The model the catalog probe talks to. It only has to answer one word, so the cheapest will do.
-    probeModel        = 'gpt-6-luna'
+    reposRoot           = Join-Path $HOME 'source\repos'
+    defaultAgent        = 'copilot'
+    agents              = @('copilot', 'claude', 'agy')
+    copilot             = 'copilot'
+    claude              = 'claude'
+    agy                 = 'agy'
+    maxConcurrent       = 3
+    pollSeconds         = 3
+    defaultEffort       = 'medium'
+    defaultMaxCredits   = 30
+    maxCreditsPerJob    = 200
+    defaultMaxBudgetUsd = $null
+    maxBudgetUsdPerJob  = 100
+    defaultTimeoutMin   = 45
+    maxTimeoutMin       = 240
+    worktreeDays        = 7
+    jobDays             = 14
+    janitorMinutes      = 60
+    modelsTimeoutMin    = 10
+    # The model the Copilot catalog probe talks to. It only has to answer one word, so the cheapest will do.
+    probeModel          = 'gpt-6-luna'
+    # Claude Code has no command that lists models; these aliases always resolve to the latest of each tier,
+    # and any full model id (such as claude-sonnet-4-6) is also accepted. Override in config.json if needed.
+    claudeModels        = @(
+      [ordered]@{ id = 'sonnet'; name = 'Claude Sonnet (latest)'; category = 'balanced' }
+      [ordered]@{ id = 'opus';   name = 'Claude Opus (latest)';   category = 'powerful' }
+      [ordered]@{ id = 'haiku';  name = 'Claude Haiku (latest)';  category = 'lightweight' }
+    )
+    # Optional backend-specific deny lists. When null, translated from denyTools.
+    claudeDenyTools     = $null
+    agyDenyTools        = $null
     # Names that survive the strip even though a pattern below matches them: the read-only package
     # feeds that builds need, and the CA settings that TLS interception on the box requires.
     keepEnv           = @('JF_USER', 'JF_PASS', 'NPM_TOKEN', 'NODE_EXTRA_CA_CERTS', 'NODE_USE_SYSTEM_CA')
@@ -61,7 +83,8 @@ function Get-RtfxConfig([string]$Root) {
     # .claude/rules stay, because those are the repository's conventions.
     hidePaths         = @('.claude/skills', '.claude/commands', '.claude/agents', '.claude/settings.json',
                           '.claude/settings.local.json', '.mcp.json', '.github/mcp.json', '.github/skills',
-                          '.github/agents', '.github/hooks', '.github/copilot', '.agents')
+                          '.github/agents', '.github/hooks', '.github/copilot', '.agents', '.agent',
+                          '_agents', '_agent', '.gemini')
     # What a read job may run without anyone approving it; a job adds to this with allowTools.
     # Builds and tests are here because they only write inside the throwaway worktree, and a job
     # that cannot build cannot verify anything. A pipeline runs only if every command in it is allowed.
@@ -96,7 +119,58 @@ function Get-RtfxConfig([string]$Root) {
       if ($account[$key] -isnot [string] -or -not $account[$key]) { throw "config.json: feedAccounts: every entry needs '$key', a string that is not empty" }
     }
   }
+  $agents = @($config.agents | Where-Object { $_ })
+  if ($agents.Count -eq 0) { throw 'config.json: agents must name at least one agent (copilot, claude or agy)' }
+  foreach ($agent in $agents) {
+    if ($agent -notin $RtfxAgents) { throw "config.json: unknown agent '$agent' in agents (known: $($RtfxAgents -join ', '))" }
+  }
+  $config.agents = $agents
+  if ([string]$config.defaultAgent -notin $RtfxAgents) { throw "config.json: unknown defaultAgent '$($config.defaultAgent)' (known: $($RtfxAgents -join ', '))" }
+  if ([string]$config.defaultAgent -notin $config.agents) { throw "config.json: defaultAgent '$($config.defaultAgent)' is not in agents ($($config.agents -join ', '))" }
   return $config
+}
+
+# ---------- backend rule translation ----------
+
+# Translates rtfx's shell(...) rules to Claude Code's Bash(...) and PowerShell(...) rules.
+# Rules already written in Claude syntax (Bash(...), PowerShell(...), Read, etc.) pass through as-is.
+function ConvertTo-ClaudeToolRules([string[]]$Rules) {
+  $out = [Collections.Generic.List[string]]::new()
+  foreach ($rule in @($Rules)) {
+    if (-not $rule) { continue }
+    if ($rule -match '^shell\((.+)\)$') {
+      $cmd = ($Matches[1] -replace ':\*$', '').Trim()
+      if (-not $cmd) { continue }
+      foreach ($prefix in 'Bash', 'PowerShell') {
+        foreach ($candidate in "$prefix($cmd)", "$prefix($cmd *)") {
+          if ($candidate -notin $out) { $out.Add($candidate) }
+        }
+      }
+    }
+    elseif ($rule -notin @('write', 'memory')) {
+      if ($rule -notin $out) { $out.Add($rule) }
+    }
+  }
+  return @($out)
+}
+
+# Translates rtfx's shell(...) rules to Antigravity CLI's command(...) permission rules.
+# Rules already written in agy syntax (command(...), read_file(...), write_file(...), etc.) pass through as-is.
+function ConvertTo-AgyPermissionRules([string[]]$Rules) {
+  $out = [Collections.Generic.List[string]]::new()
+  foreach ($rule in @($Rules)) {
+    if (-not $rule) { continue }
+    if ($rule -match '^shell\((.+)\)$') {
+      $cmd = ($Matches[1] -replace ':\*$', '').Trim()
+      if (-not $cmd) { continue }
+      $candidate = "command($cmd)"
+      if ($candidate -notin $out) { $out.Add($candidate) }
+    }
+    elseif ($rule -match '^(command|read_file|write_file|read_url|execute_url|unsandboxed|mcp)\(.+\)$') {
+      if ($rule -notin $out) { $out.Add($rule) }
+    }
+  }
+  return @($out)
 }
 
 # ---------- small helpers ----------
@@ -212,24 +286,47 @@ function Read-Job([string]$JobDir, [hashtable]$Config) {
   $mode = if ($raw.mode) { [string]$raw.mode } else { 'write' }
   if ($mode -notin @('read', 'write')) { throw "mode '$mode' must be read or write" }
 
+  $agent = if ($raw.agent) { [string]$raw.agent } else { [string]$Config.defaultAgent }
+  if ($agent -notin $RtfxAgents) { throw "agent '$agent' must be one of $($RtfxAgents -join ', ')" }
+  if ($agent -notin @($Config.agents)) { throw "agent '$agent' is not enabled on this runner (enabled: $(@($Config.agents) -join ', '))" }
+
   $model = [string]$raw.model
-  if ($model -and $model -notmatch '^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$') { throw "model '$model' is not a valid model id" }
+  if ($model -and $model -notmatch '^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$') { throw "model '$model' is not a valid model id" }
 
   $effort = if ($raw.effort) { [string]$raw.effort } else { [string]$Config.defaultEffort }
-  if ($effort -notin $RtfxEfforts) { throw "effort '$effort' must be one of $($RtfxEfforts -join ', ')" }
+  $allowedEfforts = $RtfxAgentEfforts[$agent]
+  if ($effort -notin $allowedEfforts) { throw "effort '$effort' is not supported by $agent (must be one of $($allowedEfforts -join ', '))" }
 
-  $maxCredits = if ($null -ne $raw.maxCredits) { [int]$raw.maxCredits } else { [int]$Config.defaultMaxCredits }
-  if ($maxCredits -lt 30) { throw "maxCredits $maxCredits is below Copilot's minimum of 30" }
-  if ($maxCredits -gt [int]$Config.maxCreditsPerJob) { throw "maxCredits $maxCredits is above this runner's ceiling of $($Config.maxCreditsPerJob)" }
+  $maxCredits = $null
+  if ($agent -eq 'copilot') {
+    $maxCredits = if ($null -ne $raw.maxCredits) { [int]$raw.maxCredits } else { [int]$Config.defaultMaxCredits }
+    if ($maxCredits -lt 30) { throw "maxCredits $maxCredits is below Copilot's minimum of 30" }
+    if ($maxCredits -gt [int]$Config.maxCreditsPerJob) { throw "maxCredits $maxCredits is above this runner's ceiling of $($Config.maxCreditsPerJob)" }
+  }
+  elseif ($null -ne $raw.maxCredits) {
+    throw "maxCredits only applies to copilot jobs (this job uses $agent)"
+  }
+
+  $maxBudgetUsd = $null
+  if ($agent -eq 'claude') {
+    if ($null -ne $raw.maxBudgetUsd) { $maxBudgetUsd = [double]$raw.maxBudgetUsd }
+    elseif ($null -ne $Config.defaultMaxBudgetUsd) { $maxBudgetUsd = [double]$Config.defaultMaxBudgetUsd }
+    if ($null -ne $maxBudgetUsd -and ($maxBudgetUsd -le 0 -or $maxBudgetUsd -gt [double]$Config.maxBudgetUsdPerJob)) {
+      throw "maxBudgetUsd $maxBudgetUsd must be above 0 and at most $($Config.maxBudgetUsdPerJob)"
+    }
+  }
+  elseif ($null -ne $raw.maxBudgetUsd) {
+    throw "maxBudgetUsd only applies to claude jobs (this job uses $agent)"
+  }
 
   $timeoutMin = if ($null -ne $raw.timeoutMin) { [double]$raw.timeoutMin } else { [double]$Config.defaultTimeoutMin }
   if ($timeoutMin -le 0 -or $timeoutMin -gt [double]$Config.maxTimeoutMin) { throw "timeoutMin $timeoutMin must be above 0 and at most $($Config.maxTimeoutMin)" }
 
-  # Extra Copilot allow rules for this job, such as shell(dotnet test). Deny rules still win over them.
+  # Extra allow rules for this read job, such as shell(dotnet test). Deny rules still win over them.
   $allowTools = @()
   foreach ($rule in @($raw.allowTools)) {
     if ($null -eq $rule) { continue }
-    if ($rule -isnot [string] -or $rule -notmatch '^[A-Za-z0-9_.-]{1,60}(\([A-Za-z0-9 _.:*/-]{1,80}\))?$') { throw "allowTools entry '$rule' is not a rule of the form kind or kind(argument)" }
+    if ($rule -isnot [string] -or $rule -notmatch '^[A-Za-z0-9_.-]{1,60}(\([A-Za-z0-9 _.:*/-]{1,100}\))?$') { throw "allowTools entry '$rule' is not a rule of the form kind or kind(argument)" }
     $allowTools += $rule
   }
 
@@ -252,10 +349,10 @@ function Read-Job([string]$JobDir, [hashtable]$Config) {
   if (-not (Test-Path -LiteralPath $taskFile) -or -not (Get-Content -LiteralPath $taskFile -Raw).Trim()) { throw 'task.md is missing or empty' }
 
   return @{
-    id = $id; repo = $repo; base = $base; mode = $mode; model = $model; effort = $effort
-    maxCredits = $maxCredits; timeoutMin = $timeoutMin; taskFile = $taskFile; allowTools = $allowTools
-    ticket = $ticket; gitName = $gitName; gitEmail = $gitEmail; branch = $branch; commit = $commit
-    repoDir = Join-Path ([string]$Config.reposRoot) $repo
+    id = $id; repo = $repo; base = $base; mode = $mode; agent = $agent; model = $model; effort = $effort
+    maxCredits = $maxCredits; maxBudgetUsd = $maxBudgetUsd; timeoutMin = $timeoutMin; taskFile = $taskFile
+    allowTools = $allowTools; ticket = $ticket; gitName = $gitName; gitEmail = $gitEmail; branch = $branch
+    commit = $commit; repoDir = Join-Path ([string]$Config.reposRoot) $repo
   }
 }
 
@@ -333,13 +430,13 @@ function Test-GitGuards([string]$Worktree) {
   $found = [ordered]@{ pushBlocked = $false; sshBlocked = $null }
   $push = Invoke-Git @('-C', $Worktree, 'push', '--dry-run', 'origin', $target) 60
   $found.pushBlocked = $push.code -ne 0
-  if (-not $found.pushBlocked) { throw 'the push guard is not holding: a dry-run push to origin went through. Copilot was not started.' }
+  if (-not $found.pushBlocked) { throw 'the push guard is not holding: a dry-run push to origin went through. The agent was not started.' }
   # The second guard only means something for an ssh remote. It is tried with the first one taken away.
   $url = (Invoke-Git @('-C', $Worktree, 'config', '--get', 'remote.origin.url')).output
   if ($url -match '^(ssh://|[^/@\s]+@[^:/\s]+:)') {
     $ssh = Invoke-Git @('-C', $Worktree, 'push', '--dry-run', 'origin', $target) 60 @{ GIT_CONFIG_COUNT = '0' }
     $found.sshBlocked = $ssh.code -ne 0
-    if (-not $found.sshBlocked) { throw 'the ssh guard is not holding: with the push URL guard taken away, a dry-run push to origin went through. Copilot was not started.' }
+    if (-not $found.sshBlocked) { throw 'the ssh guard is not holding: with the push URL guard taken away, a dry-run push to origin went through. The agent was not started.' }
   }
   return $found
 }
@@ -486,8 +583,9 @@ function Get-JobSummary([string]$JobDir, $Status) {
   if ($job -isnot [Collections.IDictionary]) { $job = @{} }
   return [ordered]@{
     id = Split-Path $JobDir -Leaf; state = $Status.state; repo = $job.repo; mode = $(if ($job.mode) { $job.mode } else { 'write' })
+    agent = $(if ($job.agent) { [string]$job.agent } elseif ($Status.agent) { [string]$Status.agent } else { 'copilot' })
     model = $job.model; ticket = $job.ticket; queuedAt = $Status.queuedAt; startedAt = $Status.startedAt
-    finishedAt = $Status.finishedAt; credits = $Status.credits; nearCreditCap = [bool]$Status.nearCreditCap; error = $Status.error
+    finishedAt = $Status.finishedAt; credits = $Status.credits; costUsd = $Status.costUsd; nearCreditCap = [bool]$Status.nearCreditCap; error = $Status.error
   }
 }
 
@@ -496,8 +594,8 @@ function Get-JobSummary([string]$JobDir, $Status) {
 # Pulls the final assistant message and the credit count out of Copilot's JSONL output.
 function Get-CopilotOutcome([string]$JobDir) {
   $outcome = @{
-    finalMessage = $null; credits = $null; model = $null; sessionId = $null; events = 0; mcpConnected = @()
-    tokens = $null; budgetPercent = $null; budgetUsed = $null
+    finalMessage = $null; credits = $null; costUsd = $null; model = $null; sessionId = $null; events = 0; mcpConnected = @()
+    tokens = $null; budgetPercent = $null; budgetUsed = $null; budgetExceeded = $false
   }
   $nano = $null
   $file = Join-Path $JobDir 'copilot.jsonl'
@@ -544,33 +642,167 @@ function Get-CopilotOutcome([string]$JobDir) {
   return $outcome
 }
 
+# Pulls the final assistant message, cost and token usage out of Claude Code's stream-json output.
+function Get-ClaudeOutcome([string]$JobDir) {
+  $outcome = @{
+    finalMessage = $null; credits = $null; costUsd = $null; model = $null; sessionId = $null; events = 0; mcpConnected = @()
+    tokens = $null; budgetPercent = $null; budgetUsed = $null; budgetExceeded = $false
+  }
+  $file = Join-Path $JobDir 'claude.jsonl'
+  if (Test-Path -LiteralPath $file) {
+    try {
+      foreach ($line in [IO.File]::ReadLines($file)) {
+        if (-not $line.StartsWith('{')) { continue }
+        $outcome.events++
+        try { $entry = $line | ConvertFrom-Json -AsHashtable } catch { continue }
+        if ($entry -isnot [Collections.IDictionary]) { continue }
+        switch ([string]$entry.type) {
+          'system' {
+            if ($entry.subtype -eq 'init') {
+              if ($entry.session_id) { $outcome.sessionId = [string]$entry.session_id }
+              if ($entry.model) { $outcome.model = [string]$entry.model }
+              foreach ($srv in @($entry.mcp_servers)) {
+                if ($srv -is [Collections.IDictionary] -and $srv.status -eq 'connected' -and $srv.name -notin $outcome.mcpConnected) {
+                  $outcome.mcpConnected += [string]$srv.name
+                }
+              }
+            }
+          }
+          'assistant' {
+            $msg = $entry.message
+            if ($msg -is [Collections.IDictionary]) {
+              if (-not $outcome.model -and $msg.model) { $outcome.model = [string]$msg.model }
+              $parts = @()
+              foreach ($block in @($msg.content)) {
+                if ($block -is [Collections.IDictionary] -and $block.type -eq 'text' -and $block.text -is [string] -and $block.text.Trim()) {
+                  $parts += $block.text
+                }
+              }
+              if ($parts.Count -gt 0) { $outcome.finalMessage = ($parts -join "`n").Trim() }
+            }
+          }
+          'result' {
+            if ($entry.session_id) { $outcome.sessionId = [string]$entry.session_id }
+            if ($entry.result -is [string] -and $entry.result.Trim()) { $outcome.finalMessage = $entry.result }
+            if ($null -ne $entry.total_cost_usd) { $outcome.costUsd = [Math]::Round([double]$entry.total_cost_usd, 6) }
+            if ($entry.subtype -eq 'error_max_budget_usd') { $outcome.budgetExceeded = $true }
+            $u = $entry.usage
+            if ($u -is [Collections.IDictionary]) {
+              $outcome.tokens = [ordered]@{}
+              if ($null -ne $u.input_tokens) { $outcome.tokens['input'] = $u.input_tokens }
+              if ($null -ne $u.cache_read_input_tokens) { $outcome.tokens['cache_read'] = $u.cache_read_input_tokens }
+              if ($null -ne $u.cache_creation_input_tokens) { $outcome.tokens['cache_write'] = $u.cache_creation_input_tokens }
+              if ($null -ne $u.output_tokens) { $outcome.tokens['output'] = $u.output_tokens }
+            }
+          }
+        }
+      }
+    } catch { }
+  }
+  return $outcome
+}
+
+# Pulls the final assistant message and token usage out of Antigravity CLI's stream-json output.
+function Get-AgyOutcome([string]$JobDir) {
+  $outcome = @{
+    finalMessage = $null; credits = $null; costUsd = $null; model = $null; sessionId = $null; events = 0; mcpConnected = @()
+    tokens = $null; budgetPercent = $null; budgetUsed = $null; budgetExceeded = $false
+  }
+  $file = Join-Path $JobDir 'agy.jsonl'
+  $stepText = @{}
+  $lastStep = $null
+  if (Test-Path -LiteralPath $file) {
+    try {
+      foreach ($line in [IO.File]::ReadLines($file)) {
+        if (-not $line.StartsWith('{')) { continue }
+        $outcome.events++
+        try { $entry = $line | ConvertFrom-Json -AsHashtable } catch { continue }
+        if ($entry -isnot [Collections.IDictionary]) { continue }
+        switch ([string]$entry.event) {
+          'init' {
+            if ($entry.conversation_id) { $outcome.sessionId = [string]$entry.conversation_id }
+            if ($entry.init -is [Collections.IDictionary] -and $entry.init.model) { $outcome.model = [string]$entry.init.model }
+          }
+          'step_update' {
+            $su = $entry.step_update
+            if ($su -is [Collections.IDictionary] -and $su.step_type -eq 'agent_response' -and $su.text_delta -is [string]) {
+              $idx = [string]$su.step_index
+              if (-not $stepText.ContainsKey($idx)) { $stepText[$idx] = [Text.StringBuilder]::new() }
+              [void]$stepText[$idx].Append($su.text_delta)
+              $lastStep = $idx
+            }
+          }
+          'result' {
+            $r = $entry.result
+            if ($r -is [Collections.IDictionary]) {
+              if ($r.conversation_id) { $outcome.sessionId = [string]$r.conversation_id }
+              if ($r.response -is [string] -and $r.response.Trim()) { $outcome.finalMessage = $r.response.TrimEnd() }
+              $u = $r.usage
+              if ($u -is [Collections.IDictionary]) {
+                $outcome.tokens = [ordered]@{}
+                if ($null -ne $u.input_tokens) { $outcome.tokens['input'] = $u.input_tokens }
+                if ($null -ne $u.cache_read_tokens) { $outcome.tokens['cache_read'] = $u.cache_read_tokens }
+                if ($null -ne $u.output_tokens) { $outcome.tokens['output'] = $u.output_tokens }
+                if ($null -ne $u.thinking_tokens) { $outcome.tokens['thinking'] = $u.thinking_tokens }
+              }
+            }
+          }
+        }
+      }
+    } catch { }
+  }
+  if (-not $outcome.finalMessage -and $null -ne $lastStep -and $stepText.ContainsKey($lastStep)) {
+    $text = $stepText[$lastStep].ToString().Trim()
+    if ($text) { $outcome.finalMessage = $text }
+  }
+  return $outcome
+}
+
+function Get-JobOutcome([string]$JobDir, [string]$Agent) {
+  switch ($Agent) {
+    'claude' { return Get-ClaudeOutcome $JobDir }
+    'agy'    { return Get-AgyOutcome $JobDir }
+    default  { return Get-CopilotOutcome $JobDir }
+  }
+}
+
 # Writes result.json, then the terminal status. In that order, so whoever sees a terminal state
 # finds the result already there.
 function Complete-Job([string]$JobDir, [string]$State, [string]$ErrorText, [hashtable]$Extra) {
   $status = Get-JobStatus $JobDir
   $job = Read-JsonFile (Join-Path $JobDir 'job.json')
   if ($job -isnot [Collections.IDictionary]) { $job = @{} }
-  $outcome = Get-CopilotOutcome $JobDir
+  $agent = if ($job.agent) { [string]$job.agent } else { 'copilot' }
+  $outcome = Get-JobOutcome $JobDir $agent
   $finished = Get-UtcStamp
   $started = if ($status) { $status.startedAt } else { $null }
   $duration = $null
   if ($started) { $duration = [int]((ConvertTo-UtcTime $finished) - (ConvertTo-UtcTime $started)).TotalSeconds }
 
-  # A run that was killed never reports its cost. What can be said is a floor: the budget note is
-  # rounded to a whole percent, so one percent less than it shows has certainly been spent.
-  $cap = 0.0
-  if ($null -ne $job.maxCredits) { try { $cap = [double]$job.maxCredits } catch { } }
-  if ($cap -le 0) { $cap = 30.0 }
+  $cap = $null
   $floor = $null
-  if ($null -eq $outcome.credits) {
-    if ($outcome.budgetPercent -gt 1) { $floor = [Math]::Round(($outcome.budgetPercent - 1) / 100.0 * $cap, 2) }
-    if ($null -ne $outcome.budgetUsed -and ($null -eq $floor -or $outcome.budgetUsed -gt $floor)) { $floor = $outcome.budgetUsed }
+  $nearCap = $false
+  if ($agent -eq 'copilot') {
+    # A run that was killed never reports its cost. What can be said is a floor: the budget note is
+    # rounded to a whole percent, so one percent less than it shows has certainly been spent.
+    $cap = 0.0
+    if ($null -ne $job.maxCredits) { try { $cap = [double]$job.maxCredits } catch { } }
+    if ($cap -le 0) { $cap = 30.0 }
+    if ($null -eq $outcome.credits) {
+      if ($outcome.budgetPercent -gt 1) { $floor = [Math]::Round(($outcome.budgetPercent - 1) / 100.0 * $cap, 2) }
+      if ($null -ne $outcome.budgetUsed -and ($null -eq $floor -or $outcome.budgetUsed -gt $floor)) { $floor = $outcome.budgetUsed }
+    }
+
+    # Copilot's cap is soft, and it does not wait for it: once nine tenths are spent it makes the
+    # next model call the last and takes the tools away. A job that ends up there may have been
+    # wound down rather than finished, and must not read like any other finished job.
+    $nearCap = $null -ne $outcome.credits -and $outcome.credits -ge 0.9 * $cap
   }
 
-  # Copilot's cap is soft, and it does not wait for it: once nine tenths are spent it makes the
-  # next model call the last and takes the tools away. A job that ends up there may have been
-  # wound down rather than finished, and must not read like any other finished job.
-  $nearCap = $null -ne $outcome.credits -and $outcome.credits -ge 0.9 * $cap
+  $maxBudgetUsd = $null
+  if ($agent -eq 'claude' -and $null -ne $job.maxBudgetUsd) {
+    try { $maxBudgetUsd = [double]$job.maxBudgetUsd } catch { }
+  }
 
   $result = [ordered]@{
     id                = Split-Path $JobDir -Leaf
@@ -578,14 +810,17 @@ function Complete-Job([string]$JobDir, [string]$State, [string]$ErrorText, [hash
     error             = if ($ErrorText) { $ErrorText } else { $null }
     repo              = $job.repo
     mode              = $job.mode
+    agent             = $agent
     ticket            = $job.ticket
-    model             = $outcome.model
+    model             = if ($outcome.model) { $outcome.model } else { $job.model }
     sessionId         = $outcome.sessionId
     finalMessage      = $outcome.finalMessage
     credits           = $outcome.credits
     creditsLowerBound = $floor
     creditCap         = $cap
     nearCreditCap     = $nearCap
+    costUsd           = $outcome.costUsd
+    maxBudgetUsd      = $maxBudgetUsd
     tokens            = $outcome.tokens
     startedAt         = $started
     finishedAt        = $finished
@@ -596,9 +831,10 @@ function Complete-Job([string]$JobDir, [string]$State, [string]$ErrorText, [hash
   if ($result.Contains('warnings')) { $warnings = @($result['warnings'] | Where-Object { $_ }) }
   if ($outcome.mcpConnected.Count -gt 0) { $warnings += "MCP servers connected during the run: $($outcome.mcpConnected -join ', ')" }
   if ($nearCap) { $warnings += "spent $($outcome.credits) of its $cap credit cap: past nine tenths Copilot makes the next model call the last and disables tools, so the work may have been cut short" }
+  if ($outcome.budgetExceeded) { $warnings += "reached its maxBudgetUsd cap of $maxBudgetUsd USD, so the work may have been cut short" }
   $result['warnings'] = $warnings
   Write-JsonFile (Join-Path $JobDir 'result.json') $result
-  Set-JobStatus $JobDir @{ state = $State; finishedAt = $finished; error = $result.error; credits = $outcome.credits; nearCreditCap = $nearCap }
+  Set-JobStatus $JobDir @{ state = $State; agent = $agent; finishedAt = $finished; error = $result.error; credits = $outcome.credits; costUsd = $outcome.costUsd; nearCreditCap = $nearCap }
 }
 
 # ---------- worktrees ----------

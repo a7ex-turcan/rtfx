@@ -5,21 +5,21 @@ Contents: [The tools](#the-tools) · [The usual flow](#the-usual-flow) ·
 
 ## The tools
 
-The MCP server gives Claude Code eleven tools.
+The MCP server gives Claude Code or Antigravity CLI (`agy`) eleven tools.
 
 | tool | what it does |
 | --- | --- |
-| `delegate(task, repo, mode?, base?, commit?, model?, effort?, max_credits?, timeout_min?, ticket?, allow_tools?, wait_seconds?)` | starts one job and returns its id; with `wait_seconds` it waits and includes the result if the job ended in time |
-| `fan_out(jobs[])` | starts up to 40 jobs, each with delegate's fields; all are checked before any is submitted |
+| `delegate(task, repo, agent?, mode?, base?, commit?, model?, effort?, max_credits?, max_budget_usd?, timeout_min?, ticket?, allow_tools?, wait_seconds?)` | starts one job and returns its id; with `wait_seconds` it waits and includes the result if the job ended in time |
+| `fan_out(jobs[])` | starts up to 40 jobs (possibly targeting different agents), each with delegate's fields; all are checked before any is submitted |
 | `wait(job_ids[], timeout_s?)` | returns when every job has ended or the time is up, with each job's state |
-| `status(job_id?)` | one job, or the runner's health and the recent jobs |
-| `logs(job_id, tail?)` | the end of the worker's log, Copilot's last messages and its last commands |
-| `result(job_id)` | the final report, credits, commits, changed files, diffstat, guards and warnings |
+| `status(job_id?)` | one job, or the runner(s)' health and the recent jobs |
+| `logs(job_id, tail?)` | the end of the worker's log, the agent's last messages and its last commands |
+| `result(job_id)` | the final report, credits/cost/tokens, commits, changed files, diffstat, guards and warnings |
 | `diff(job_id, path?)` | the job's change as a patch, whole or for one path, before any fetch |
 | `fetch(job_id, branch?)` | adds the job's branch to the local checkout; checks nothing out, and refuses a name that is taken |
 | `abort(job_id)` | stops a job; a write job keeps the work it had done |
 | `discard(job_id)` | drops an unwanted job's worktree and branch now |
-| `models(refresh?)` | the models Copilot offers, with prices |
+| `models(agent?, refresh?)` | the models the chosen agent offers (`copilot` with credit prices, `agy` from `agy models`, `claude` tier aliases) |
 
 The fields of a job:
 
@@ -27,15 +27,17 @@ The fields of a job:
 | --- | --- | --- |
 | `task` | required | the brief, in full, any length |
 | `repo` | required | the repository's folder name |
+| `agent` | `defaultAgent` (`copilot`) | which coding agent runs the job: `copilot`, `claude`, or `agy` |
 | `mode` | `write` | `write`: work on a new branch and commit. `read`: change nothing; builds and tests are still allowed |
 | `base` | `main` | the branch to start from, read as `origin/<base>` |
 | `commit` | none | an exact commit to start from instead, such as a pull request's head; the worker's checkout must have it |
-| `model` | `gpt-6-luna` | a model id from `models` |
-| `effort` | `medium` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max` |
-| `max_credits` | 60 | the credit cap, 30 to 200 |
+| `model` | `gpt-6-luna` for Copilot; CLI default for Claude/`agy` unless configured | a model id from `models` for the chosen agent |
+| `effort` | `medium` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max` (`claude`: `low`..`max`; `agy`: `none`, `low`..`max`; `copilot`: all) |
+| `max_credits` | 60 (Copilot only) | Copilot credit cap, 30 to 200; rejected on `claude`/`agy` jobs |
+| `max_budget_usd` | none (Claude only) | optional Claude spend cap in USD (up to 100); rejected on `copilot`/`agy` jobs |
 | `timeout_min` | 45 | the runner stops the job after this long, at most 240 |
 | `ticket` | none | write jobs: a key such as `ABC-123`; every commit subject then starts `ABC-123: ` |
-| `allow_tools` | none | read jobs: extra commands to allow, as Copilot rules such as `shell(cargo test)` |
+| `allow_tools` | none | read jobs: extra commands to allow beyond the default list, as `shell(cargo test)` (translated for Claude and `agy`) or native rules |
 
 A job nobody will pick up is not queued: when the runner's heartbeat is more than two minutes old,
 `delegate` says the runner is down and how to start it. When the worker does not answer over ssh,
@@ -100,13 +102,14 @@ defaults are in `client\lib.ps1`. Each prints JSON.
 
 ```powershell
 pwsh -NoProfile -File client\submit.ps1 -Repo <repo> -TaskFile brief.md -Ticket ABC-123 -MaxCredits 60
-pwsh -NoProfile -File client\submit.ps1 -Repo <repo> -Mode read -Task 'What does the README cover?'
+pwsh -NoProfile -File client\submit.ps1 -Repo <repo> -Agent agy -Model gemini-4-neon-high -TaskFile brief.md
+pwsh -NoProfile -File client\submit.ps1 -Repo <repo> -Agent claude -MaxBudgetUsd 5 -Mode read -Task 'What does the README cover?'
 pwsh -NoProfile -File client\wait.ps1   -Id <id>                 # exit 0 done, 2 ended otherwise, 3 still going
 pwsh -NoProfile -File client\result.ps1 -Id <id> [-Report]
 pwsh -NoProfile -File client\fetch.ps1  -Id <id> -Target <local checkout>
 pwsh -NoProfile -File client\abort.ps1  -Id <id>
 pwsh -NoProfile -File client\discard.ps1 -Id <id>                # work not wanted: drop its worktree and branch now
-pwsh -NoProfile -File client\models.ps1 [-Refresh]
+pwsh -NoProfile -File client\models.ps1 [-Agent copilot|claude|agy] [-Refresh]
 ```
 
 `submit` takes the commit identity of a write job from `-GitName` and `-GitEmail`, or from the git

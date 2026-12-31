@@ -196,7 +196,9 @@ later added to that checkout. The folder names have to be the same on both machi
 C:\Tools\rtfx\rtfx.exe version      # 0.3.2
 ```
 
-## 5. Connect it to Claude Code
+## 5. Connect it to Claude Code or Antigravity CLI (`agy`)
+
+### Claude Code
 
 ```powershell
 claude mcp add --scope user rtfx -- C:\Tools\rtfx\rtfx.exe mcp
@@ -205,17 +207,23 @@ claude mcp add --scope user rtfx -- C:\Tools\rtfx\rtfx.exe mcp
 `--scope user` makes the tools available in every project. Leave it out to add them only to the
 project you are in.
 
-**Check:**
+**Check:** `claude mcp list` should list `rtfx` as connected.
+
+### Antigravity CLI (`agy`)
 
 ```powershell
-claude mcp list
+agy mcp add rtfx -- C:\Tools\rtfx\rtfx.exe mcp
 ```
 
-rtfx has to be listed as connected. If it is listed as failed, run
-`C:\Tools\rtfx\rtfx.exe mcp` by hand: a `config.json` it cannot accept is reported on the first
-line (`rtfx: ...`). When it prints nothing and waits, the server is fine; stop it with Ctrl+C.
+(Or add `rtfx` under `mcpServers` in `~/.gemini/config/mcp_config.json`.)
 
-Then start Claude Code and ask:
+**Check:** `agy mcp list` should list `rtfx` (or run `/mcp` inside `agy`).
+
+If either client reports rtfx as failed, run `C:\Tools\rtfx\rtfx.exe mcp` by hand: a `config.json`
+it cannot accept is reported on the first line (`rtfx: ...`). When it prints nothing and waits, the
+server is fine; stop it with Ctrl+C.
+
+Then start Claude Code or `agy` and ask:
 
 ```text
 Use rtfx to check the runner's status.

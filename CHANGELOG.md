@@ -10,6 +10,27 @@ version, so write the section before tagging.
 
 ## [Unreleased]
 
+### Added
+
+- Multi-agent delegation: Claude Code and Antigravity CLI (`agy`) can now delegate to **GitHub
+  Copilot CLI (`copilot`)**, **Claude Code (`claude`)**, or **Antigravity CLI (`agy`)** via the
+  optional `agent` parameter on `delegate`, `fan_out` and `models` (and `-Agent` on
+  `client\submit.ps1` and `client\models.ps1`).
+- Multi-target and local runner routing: the MCP server's `config.json` accepts `defaultAgent`
+  (`RTFX_DEFAULT_AGENT`) and an `agents` map (`copilot`, `claude`, `agy`) so each agent can target
+  either a remote SSH worker or a local runner on the same machine (`"remoteHost": "."`).
+  `LocalTransport` now falls back to `remoteRoot` for runner scripts (`logs.ps1`) when
+  `RTFX_RUNNER_SCRIPTS` is not set.
+- Claude Code runner backend: runs `claude --safe-mode --strict-mcp-config --disable-slash-commands
+  --no-session-persistence --output-format stream-json --verbose`, translates deny/allow rules to
+  both `Bash(...)` and `PowerShell(...)`, supports optional `max_budget_usd`, parses cost and
+  tokens into `result.json`, and supports `logs` and `models`.
+- Antigravity CLI (`agy`) runner backend: runs `agy --no-server --disable-slash-commands
+  --settings <job-settings> --output-format stream-json`, locks down `mcp(*)`, `read_url(*)`,
+  `execute_url(*)`, `write_file(*)` (in read mode) and `command(...)` deny/allow rules, parses
+  tokens into `result.json`, supports `logs`, and populates `models(agent: "agy")` directly from
+  `agy models`.
+
 ### Changed
 
 - The documentation. Getting started is now a guide of its own (`docs/getting-started.md`) that

@@ -27,7 +27,9 @@ public sealed class RtfxConfigTests : IDisposable
         Assert.Equal("C:/rtfx", config.RemoteRoot);
         Assert.EndsWith(Path.Combine("source", "repos"), config.LocalRepos);
         Assert.Equal("gpt-6-luna", config.DefaultModel);
+        Assert.Equal("copilot", config.DefaultAgent);
         Assert.Null(config.RunnerScripts);
+        Assert.Single(config.DistinctTargets());
     }
 
     [Fact]
@@ -69,6 +71,10 @@ public sealed class RtfxConfigTests : IDisposable
     [InlineData("""{ "remoteHots": "box" }""", "unknown setting 'remoteHots'")]
     [InlineData("""{ "remoteHost": 5 }""", "'remoteHost' must be a string")]
     [InlineData("""{ "remoteHost": "" }""", "'remoteHost' must be a string")]
+    [InlineData("""{ "defaultAgent": "codex" }""", "not a known agent")]
+    [InlineData("""{ "agents": { "codex": {} } }""", "unknown agent 'codex'")]
+    [InlineData("""{ "agents": { "agy": { "bogus": "x" } } }""", "unknown setting 'bogus'")]
+    [InlineData("""{ "agents": "nope" }""", "'agents' must be a JSON object")]
     [InlineData("""["box"]""", "must hold a JSON object")]
     [InlineData("""{ "remoteHost": """, "is not valid JSON")]
     public void A_file_that_is_wrong_is_refused_with_the_reason(string content, string expected)
@@ -78,5 +84,46 @@ public sealed class RtfxConfigTests : IDisposable
         var error = Assert.Throws<InvalidOperationException>(() => RtfxConfig.FromEnvironment(Environment(), file));
 
         Assert.Contains(expected, error.Message);
+    }
+
+    [Fact]
+    public void Per_agent_targets_route_each_agent_and_group_distinct_runners()
+    {
+        var file = File("""
+            {
+              "remoteHost": "copilot-box",
+              "remoteRoot": "C:/rtfx",
+              "defaultAgent": "agy",
+              "agents": {
+                "agy": { "remoteHost": ".", "remoteRoot": "D:\\rtfx-local", "defaultModel": "gemini-4-neon-high" },
+                "claude": { "remoteHost": ".", "remoteRoot": "D:/rtfx-local", "defaultModel": "sonnet" }
+              }
+            }
+            """);
+
+        var config = RtfxConfig.FromEnvironment(Environment(), file);
+
+        Assert.Equal("agy", config.DefaultAgent);
+        Assert.Equal("copilot-box", config.TargetFor("copilot").RemoteHost);
+        Assert.Equal("gpt-6-luna", config.TargetFor("copilot").DefaultModel);
+        Assert.Equal(".", config.TargetFor("agy").RemoteHost);
+        Assert.Equal("D:/rtfx-local", config.TargetFor("agy").RemoteRoot);
+        Assert.Equal("gemini-4-neon-high", config.TargetFor("agy").DefaultModel);
+        Assert.Equal("sonnet", config.TargetFor("claude").DefaultModel);
+
+        var targets = config.DistinctTargets();
+        Assert.Equal(2, targets.Count);
+        Assert.Equal(["copilot"], targets[0].Agents);
+        Assert.Equal(["claude", "agy"], targets[1].Agents);
+    }
+
+    [Fact]
+    public void Default_agent_can_be_overridden_by_environment_variable()
+    {
+        var file = File("""{ "defaultAgent": "copilot" }""");
+
+        var config = RtfxConfig.FromEnvironment(Environment(("RTFX_DEFAULT_AGENT", "claude")), file);
+
+        Assert.Equal("claude", config.DefaultAgent);
     }
 }

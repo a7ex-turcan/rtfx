@@ -9,7 +9,7 @@
     <!-- One version for the server and the runner (runner/lib.ps1). build/version.ps1 fails when they differ. -->
     <Version>0.3.2</Version>
     <Product>rtfx</Product>
-    <Description>Hands coding jobs from Claude Code to GitHub Copilot CLI on another machine.</Description>
+    <Description>Hands coding jobs between Claude Code, Antigravity CLI (agy) and GitHub Copilot CLI.</Description>
   </PropertyGroup>
 
   <ItemGroup>

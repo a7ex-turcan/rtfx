@@ -97,7 +97,7 @@ try {
   git -C $demo remote add origin $remote
   git -C $demo push --quiet -u origin main 2>$null
 
-  @{ reposRoot = $repos; copilot = (Join-Path $PSScriptRoot 'fake-copilot.ps1'); pollSeconds = 1; maxConcurrent = 2; janitorMinutes = 0.05
+  @{ reposRoot = $repos; copilot = (Join-Path $PSScriptRoot 'fake-copilot.ps1'); claude = (Join-Path $PSScriptRoot 'fake-claude.ps1'); agy = (Join-Path $PSScriptRoot 'fake-agy.ps1'); pollSeconds = 1; maxConcurrent = 2; janitorMinutes = 0.05
      feedAccounts = @(@{ match = '*/team-feed/*'; userVar = 'TEAM_FEED_USER'; passVar = 'TEAM_FEED_PASS' }) } |
     ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $root 'config.json')
 
@@ -446,7 +446,63 @@ try {
     Check 'mcp: discard has the runner drop an unwanted job''s worktree' ($dropped.code -eq 0 -and (Wait-Until { -not (Test-Path -LiteralPath (Join-Path $root 'wt\write3')) } 30)) $dropped.text
     $catalog = Mcp 'models'
     Check 'mcp: models lists what Copilot offers, cheapest first' ($catalog.code -eq 0 -and $catalog.json.models[0].id -eq 'fake-small' -and $catalog.json.defaultModel -eq 'fake-model') $catalog.text
+
+    $agyCatalog = Mcp 'models' @{ agent = 'agy' }
+    Check 'mcp: models(agent=agy) returns agy models from agy models' ($agyCatalog.code -eq 0 -and $agyCatalog.json.agent -eq 'agy' -and $agyCatalog.json.models[0].id -eq 'gemini-4-neon-high') $agyCatalog.text
+
+    $claudeCatalog = Mcp 'models' @{ agent = 'claude' }
+    Check 'mcp: models(agent=claude) returns claude models' ($claudeCatalog.code -eq 0 -and $claudeCatalog.json.agent -eq 'claude' -and $claudeCatalog.json.models[0].id -eq 'sonnet') $claudeCatalog.text
+
+    # --- claude and agy jobs via MCP server
+    $claudeJob = Mcp 'delegate' @{ task = 'FAKE:write'; repo = 'demo'; agent = 'claude'; ticket = 'CLD-1'; max_budget_usd = 5; wait_seconds = 60 }
+    Check 'mcp: claude write job finishes with commits, cost and bundle' ($claudeJob.code -eq 0 -and $claudeJob.json.state -eq 'done' -and $claudeJob.json.agent -eq 'claude' -and $claudeJob.json.result.costUsd -eq 0.0425 -and @($claudeJob.json.result.commits).Count -eq 2) $claudeJob.text
+    $claudeLogs = Mcp 'logs' @{ job_id = $claudeJob.json.job_id; tail = 5 }
+    Check 'mcp: claude logs returns messages and commands' ($claudeLogs.code -eq 0 -and $claudeLogs.json.agent -eq 'claude' -and @($claudeLogs.json.commands).Count -ge 1 -and @($claudeLogs.json.commands)[0].ok -eq $true) $claudeLogs.text
+    $claudePatch = Mcp 'diff' @{ job_id = $claudeJob.json.job_id; path = 'added-by-claude.txt' }
+    Check 'mcp: claude diff returns the file patch' ($claudePatch.code -eq 0 -and $claudePatch.text -like '*+added by fake claude*') $claudePatch.text
+
+    $agyJob = Mcp 'delegate' @{ task = 'FAKE:write'; repo = 'demo'; agent = 'agy'; ticket = 'AGY-1'; model = 'gemini-4-neon-high'; wait_seconds = 60 }
+    Check 'mcp: agy write job finishes with commits, tokens and bundle' ($agyJob.code -eq 0 -and $agyJob.json.state -eq 'done' -and $agyJob.json.agent -eq 'agy' -and $agyJob.json.result.tokens.thinking -eq 40 -and @($agyJob.json.result.commits).Count -eq 2) $agyJob.text
+    $agyLogs = Mcp 'logs' @{ job_id = $agyJob.json.job_id; tail = 5 }
+    Check 'mcp: agy logs returns messages and commands' ($agyLogs.code -eq 0 -and $agyLogs.json.agent -eq 'agy' -and @($agyLogs.json.commands).Count -ge 1 -and @($agyLogs.json.commands)[0].tool -eq 'run_command' -and @($agyLogs.json.commands)[0].ok -eq $true) $agyLogs.text
+    $agyFetched = Mcp 'fetch' @{ job_id = $agyJob.json.job_id; branch = 'from-agy' }
+    Check 'mcp: fetch works for an agy write job' ($agyFetched.code -eq 0 -and (git -C $demo rev-parse 'from-agy') -eq $agyJob.json.result.headCommit) $agyFetched.text
+
+    $cross = Mcp 'fan_out' @{ jobs = @(
+      @{ task = 'Summarise the README.'; repo = 'demo'; mode = 'read'; agent = 'copilot' },
+      @{ task = 'Summarise the README.'; repo = 'demo'; mode = 'read'; agent = 'claude' },
+      @{ task = 'Summarise the README.'; repo = 'demo'; mode = 'read'; agent = 'agy' }
+    ) }
+    Check 'mcp: fan_out submits across copilot, claude and agy' ($cross.code -eq 0 -and $cross.json.submitted -eq 3) $cross.text
+    $crossWait = Mcp 'wait' @{ job_ids = @($cross.json.job_ids); timeout_s = 60 }
+    Check 'mcp: all three agents finish in cross-agent fan_out' ($crossWait.code -eq 0 -and $crossWait.json.all_done -eq $true -and @($crossWait.json.jobs | Where-Object { $_.state -eq 'done' }).Count -eq 3) $crossWait.text
   }
+
+  # --- claude and agy backend safety checks (direct runner)
+  Submit 'claude-args' 'FAKE:args' @{ agent = 'claude'; model = 'sonnet'; allowTools = @('shell(cargo test)') }
+  Submit 'claude-budget' 'FAKE:budget' @{ agent = 'claude'; model = 'sonnet'; maxBudgetUsd = 2.5 }
+  Submit 'claude-fail' 'FAKE:fail' @{ agent = 'claude'; model = 'sonnet' }
+  Submit 'agy-args' 'FAKE:args' @{ agent = 'agy'; model = 'gemini-helium-low'; allowTools = @('shell(cargo test)') }
+  Submit 'agy-fail' 'FAKE:fail' @{ agent = 'agy'; model = 'gemini-helium-low' }
+  foreach ($id in 'claude-args', 'claude-budget', 'claude-fail', 'agy-args', 'agy-fail') {
+    [void](Wait-State $id @('done', 'failed', 'cancelled', 'timeout'))
+  }
+  $ca = Result 'claude-args'
+  Check 'claude: runs in safe-mode with strict MCP, dontAsk, allowedTools and disallowedTools' ($ca.state -eq 'done' -and $ca.finalMessage -like '*--safe-mode*' -and $ca.finalMessage -like '*--strict-mcp-config*' -and $ca.finalMessage -like '*--permission-mode | dontAsk*' -and $ca.finalMessage -like '*Bash(cargo test)*' -and $ca.finalMessage -like '*PowerShell(git push *)*') $ca.finalMessage
+  Check 'claude: an MCP server that connects anyway is reported' (($ca.warnings -join ' ') -like '*sneaky*') ($ca.warnings -join ' ')
+  $cb = Result 'claude-budget'
+  Check 'claude: hitting max_budget_usd adds a warning' ($cb.state -eq 'done' -and ($cb.warnings -join ' ') -like '*maxBudgetUsd cap of 2.5*') ($cb.warnings -join ' ')
+  $cf = Result 'claude-fail'
+  Check 'claude: a failing run is reported' ($cf.state -eq 'failed' -and $cf.error -like '*claude exited 3*asked to fail*') $cf.error
+  $aa = Result 'agy-args'
+  Check 'agy: runs with --no-server, --disable-slash-commands and settings locking down mcp/write/push' ($aa.state -eq 'done' -and $aa.finalMessage -like '*--no-server*' -and $aa.finalMessage -like '*--disable-slash-commands*' -and $aa.finalMessage -like '*write_file(*)*' -and $aa.finalMessage -like '*mcp(*)*' -and $aa.finalMessage -like '*command(git push)*' -and $aa.finalMessage -like '*command(cargo test)*') $aa.finalMessage
+  $af = Result 'agy-fail'
+  Check 'agy: a failing run is reported' ($af.state -eq 'failed' -and $af.error -like '*agy exited 4*asked to fail*') $af.error
+
+  $agyList = Client 'models' @('-Agent', 'agy', '-TimeoutMin', '2')
+  Check 'client models -Agent agy returns the agy catalog' ($agyList.code -eq 0 -and $agyList.json.agent -eq 'agy' -and $agyList.json.count -eq 2) $agyList.text
+  $claudeList = Client 'models' @('-Agent', 'claude', '-TimeoutMin', '2')
+  Check 'client models -Agent claude returns the claude catalog' ($claudeList.code -eq 0 -and $claudeList.json.agent -eq 'claude' -and $claudeList.json.count -eq 3) $claudeList.text
 
   # --- the model list
   $listed = Client 'models' @('-TimeoutMin', '2')

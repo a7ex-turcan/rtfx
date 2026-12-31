@@ -205,6 +205,40 @@ public sealed class RunnerClientTests : IDisposable
     }
 
     [Fact]
+    public async Task Submit_refuses_an_agent_that_the_runners_heartbeat_does_not_enable()
+    {
+        _runner.Write("heartbeat.json", new JsonObject
+        {
+            ["at"] = FakeRunner.Stamp(DateTime.UtcNow), ["pid"] = 1, ["version"] = "9.9.9", ["host"] = "fake",
+            ["agents"] = new JsonArray("copilot"), ["running"] = new JsonArray(), ["queued"] = 0, ["maxConcurrent"] = 3,
+        });
+
+        var req = Rtfx.Jobs.JobRequest.Parse(
+            new JsonObject { ["task"] = "do it", ["repo"] = "demo", ["mode"] = "read", ["agent"] = "agy" },
+            _runner.Config);
+
+        var error = await Assert.ThrowsAsync<RunnerException>(() => _runner.Client.SubmitAsync([req], None));
+
+        Assert.Contains("does not enable agent 'agy'", error.Message);
+    }
+
+    [Fact]
+    public async Task Digest_includes_agent_and_claude_cost_fields()
+    {
+        _runner.Write("jobs/c1/result.json", new JsonObject
+        {
+            ["id"] = "c1", ["state"] = "done", ["repo"] = "demo", ["mode"] = "read", ["agent"] = "claude",
+            ["model"] = "claude-sonnet-5-5", ["costUsd"] = 0.0425, ["maxBudgetUsd"] = 5.0, ["finalMessage"] = "ok",
+        });
+
+        var digest = RunnerClient.Digest(await _runner.Client.ResultAsync("c1", None));
+
+        Assert.Equal("claude", (string?)digest["agent"]);
+        Assert.Equal(0.0425, (double)digest["costUsd"]!);
+        Assert.Equal(5.0, (double)digest["maxBudgetUsd"]!);
+    }
+
+    [Fact]
     public async Task Asking_for_the_result_of_a_running_job_says_it_is_running()
     {
         _runner.Status("busy", "running");

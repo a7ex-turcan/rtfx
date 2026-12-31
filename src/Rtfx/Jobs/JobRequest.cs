@@ -6,52 +6,75 @@ namespace Rtfx.Jobs;
 /// <summary>
 /// One job as a caller asks for it. <see cref="Parse"/> reads it from a tool's arguments and
 /// applies the defaults; <see cref="Validate"/> holds it to the same rules the runner applies,
-/// so a mistake is reported here in a sentence instead of as a failed job on the other machine.
+/// so a mistake is reported here in a sentence instead of as a failed job on the runner.
 /// </summary>
 public sealed partial record JobRequest(
     string Brief,
     string Repo,
     string Mode,
-    string Model,
+    string? Model,
     string Effort,
-    int MaxCredits,
+    int? MaxCredits,
     double TimeoutMin,
     string? Base = null,
     string? Commit = null,
     string? Ticket = null,
     string? Branch = null,
-    IReadOnlyList<string>? AllowTools = null)
+    IReadOnlyList<string>? AllowTools = null,
+    string Agent = RtfxConfig.DefaultAgentName,
+    double? MaxBudgetUsd = null)
 {
     public const int MinCredits = 30;
     public const int MaxCreditsCeiling = 200;
+    public const double MaxBudgetUsdCeiling = 100;
     public const double MaxTimeoutMin = 240;
 
     public static readonly string[] Efforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+    public static readonly string[] ClaudeEfforts = ["low", "medium", "high", "xhigh", "max"];
+    public static readonly string[] AgyEfforts = ["none", "low", "medium", "high", "xhigh", "max"];
     public static readonly string[] TerminalStates = ["done", "failed", "cancelled", "timeout"];
 
     public bool IsWrite => Mode == "write";
 
+    public static string[] EffortsFor(string agent) => agent switch
+    {
+        "claude" => ClaudeEfforts,
+        "agy" => AgyEfforts,
+        _ => Efforts,
+    };
+
     public static JobRequest Parse(JsonObject arguments, RtfxConfig config)
     {
+        var agent = Arguments.String(arguments, "agent") ?? config.DefaultAgent;
+        var target = config.TargetFor(agent);
+        var explicitCredits = Arguments.Integer(arguments, "max_credits");
+        var maxCredits = explicitCredits ?? (agent == "copilot" ? RtfxConfig.DefaultMaxCredits : (int?)null);
         var request = new JobRequest(
             Brief: Arguments.String(arguments, "task") ?? "",
             Repo: Arguments.String(arguments, "repo") ?? "",
             Mode: Arguments.String(arguments, "mode") ?? RtfxConfig.DefaultMode,
-            Model: Arguments.String(arguments, "model") ?? config.DefaultModel,
+            Model: Arguments.String(arguments, "model") ?? target.DefaultModel,
             Effort: Arguments.String(arguments, "effort") ?? RtfxConfig.DefaultEffort,
-            MaxCredits: Arguments.Integer(arguments, "max_credits") ?? RtfxConfig.DefaultMaxCredits,
+            MaxCredits: maxCredits,
             TimeoutMin: Arguments.Number(arguments, "timeout_min") ?? RtfxConfig.DefaultTimeoutMin,
             Base: Arguments.String(arguments, "base"),
             Commit: Arguments.String(arguments, "commit"),
             Ticket: Arguments.String(arguments, "ticket"),
             Branch: Arguments.String(arguments, "branch"),
-            AllowTools: Arguments.Strings(arguments, "allow_tools"));
+            AllowTools: Arguments.Strings(arguments, "allow_tools"),
+            Agent: agent,
+            MaxBudgetUsd: Arguments.Number(arguments, "max_budget_usd"));
         request.Validate();
         return request;
     }
 
     public void Validate()
     {
+        if (!RtfxConfig.KnownAgents.Contains(Agent))
+        {
+            throw new InvalidRequestException($"agent '{Agent}' must be one of {string.Join(", ", RtfxConfig.KnownAgents)}.");
+        }
+
         if (string.IsNullOrWhiteSpace(Brief))
         {
             throw new InvalidRequestException("task is empty: it is the brief the job works from.");
@@ -77,19 +100,39 @@ public sealed partial record JobRequest(
             throw new InvalidRequestException($"commit '{Commit}' is not a commit hash: 7 to 64 lowercase hex digits.");
         }
 
-        if (!ModelId().IsMatch(Model))
+        if (Model is not null && !ModelId().IsMatch(Model))
         {
             throw new InvalidRequestException($"model '{Model}' is not a model id. The models tool lists them.");
         }
 
-        if (!Efforts.Contains(Effort))
+        var allowedEfforts = EffortsFor(Agent);
+        if (!allowedEfforts.Contains(Effort))
         {
-            throw new InvalidRequestException($"effort '{Effort}' must be one of {string.Join(", ", Efforts)}.");
+            throw new InvalidRequestException($"effort '{Effort}' must be one of {string.Join(", ", allowedEfforts)} for {Agent}.");
         }
 
-        if (MaxCredits is < MinCredits or > MaxCreditsCeiling)
+        if (Agent == "copilot")
         {
-            throw new InvalidRequestException($"max_credits {MaxCredits} must be between {MinCredits} (Copilot's minimum) and {MaxCreditsCeiling} (the runner's ceiling).");
+            if (MaxCredits is not (>= MinCredits and <= MaxCreditsCeiling))
+            {
+                throw new InvalidRequestException($"max_credits {MaxCredits} must be between {MinCredits} (Copilot's minimum) and {MaxCreditsCeiling} (the runner's ceiling).");
+            }
+        }
+        else if (MaxCredits is not null)
+        {
+            throw new InvalidRequestException($"max_credits only applies to copilot jobs (this job uses {Agent}; use max_budget_usd for claude or timeout_min for agy).");
+        }
+
+        if (Agent == "claude")
+        {
+            if (MaxBudgetUsd is { } budget && budget is not (> 0 and <= MaxBudgetUsdCeiling))
+            {
+                throw new InvalidRequestException($"max_budget_usd {budget} must be above 0 and at most {MaxBudgetUsdCeiling}.");
+            }
+        }
+        else if (MaxBudgetUsd is not null)
+        {
+            throw new InvalidRequestException($"max_budget_usd only applies to claude jobs (this job uses {Agent}; use max_credits for copilot or timeout_min for agy).");
         }
 
         if (TimeoutMin is not (> 0 and <= MaxTimeoutMin))
@@ -133,11 +176,25 @@ public sealed partial record JobRequest(
             ["id"] = id,
             ["repo"] = Repo,
             ["mode"] = Mode,
-            ["model"] = Model,
+            ["agent"] = Agent,
             ["effort"] = Effort,
-            ["maxCredits"] = MaxCredits,
             ["timeoutMin"] = TimeoutMin,
         };
+        if (Model is not null)
+        {
+            job["model"] = Model;
+        }
+
+        if (MaxCredits is { } credits)
+        {
+            job["maxCredits"] = credits;
+        }
+
+        if (MaxBudgetUsd is { } budget)
+        {
+            job["maxBudgetUsd"] = budget;
+        }
+
         if (Base is not null)
         {
             job["base"] = Base;
@@ -187,13 +244,13 @@ public sealed partial record JobRequest(
     [GeneratedRegex(@"^[0-9a-f]{7,64}$")]
     private static partial Regex CommitHash();
 
-    [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$")]
+    [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$")]
     private static partial Regex ModelId();
 
     [GeneratedRegex(@"^[A-Z][A-Z0-9]{1,9}-[0-9]{1,7}$")]
     private static partial Regex TicketKey();
 
-    [GeneratedRegex(@"^[A-Za-z0-9_.-]{1,60}(\([A-Za-z0-9 _.:*/-]{1,80}\))?$")]
+    [GeneratedRegex(@"^[A-Za-z0-9_.-]{1,60}(\([A-Za-z0-9 _.:*/-]{1,100}\))?$")]
     private static partial Regex AllowRule();
 }
 
