@@ -48,9 +48,10 @@ Any job that spent nine tenths or more of its credit cap is flagged: `nearCredit
   host is a private feed, the worker sets `NuGetPackageSourceCredentials_<source name>` for the
   job. See [Private NuGet feeds](configuration.md#private-nuget-feeds).
 - No MCP server runs: Copilot switches off configured servers by name and denies their tools;
-  Claude runs with `--safe-mode --strict-mcp-config --disable-slash-commands`; `agy` runs with
+  Claude runs with `--safe-mode --restricted --strict-mcp-config --disable-slash-commands`
+  (confining file tools to the worktree and ignoring user/project/local settings); `agy` runs with
   `--no-server --disable-slash-commands` and a per-job `--settings` file denying `mcp(*)`,
-  `read_url(*)` and `execute_url(*)`.
+  `read_url(*)` and `execute_url(*)` with `allowNonWorkspaceAccess: false`.
 - It does not see the repository's skills, commands, agents, hooks and settings for coding agents,
   nor its MCP server lists (`hidePaths`). Those are another agent's workflows. The worker marks the
   files skip-worktree and deletes them from the worktree, so git reports nothing and a write job's

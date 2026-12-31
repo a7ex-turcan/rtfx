@@ -55,7 +55,17 @@ if ($fetch.code -ne 0) { throw "could not fetch $ref into $Target`: $($fetch.out
 $after = Invoke-LocalGit @('-C', $Target, 'rev-parse', '--verify', '--quiet', $ref)
 if ($after.output -ne $head) { throw "$ref in $Target is at $($after.output), but the job ended at $head" }
 
-Send-RunnerMarker $config "jobs/$Id/fetched" "$(Get-UtcStamp) fetched into $env:COMPUTERNAME"
+# On a same-machine runner sharing this checkout, tell the runner to remove the worktree but keep the branch.
+$keepBranch = $false
+if ($config.remoteHost -eq '.' -and $result.repo) {
+  $beat = Read-RunnerJson $config 'heartbeat.json'
+  if ($beat -is [Collections.IDictionary] -and $beat.reposRoot) {
+    $runnerRepo = [IO.Path]::GetFullPath((Join-Path ([string]$beat.reposRoot) ([string]$result.repo))).TrimEnd('\')
+    if ($runnerRepo.Equals($Target.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)) { $keepBranch = $true }
+  }
+}
+$markerText = if ($keepBranch) { "$(Get-UtcStamp) fetched keep-branch into $env:COMPUTERNAME" } else { "$(Get-UtcStamp) fetched into $env:COMPUTERNAME" }
+Send-RunnerMarker $config "jobs/$Id/fetched" $markerText
 
 [ordered]@{
   id         = $Id

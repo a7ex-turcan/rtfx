@@ -30,9 +30,12 @@ leaves it alone:
 
 Each entry in `agents` (`copilot`, `claude`, `agy`) is optional and may set `remoteHost`,
 `remoteRoot`, `defaultModel`, or `runnerScripts`. Any omitted field inherits the top-level setting
-(for `claude` and `agy`, an omitted `defaultModel` lets the worker CLI pick its own default).
-Setting `remoteHost` to `"."` talks directly to a runner installed locally on this machine without
-ssh — useful for delegating between Claude Code and `agy` on the same box.
+(for `claude` and `agy`, an omitted `defaultModel` lets the worker CLI pick its own default). If
+`agents` is specified without a top-level `remoteHost` (and without `RTFX_HOST`), only the agents
+listed under `agents` are configured, so rtfx does not try to reach `rtfx-worker`. Setting
+`remoteHost` to `"."` talks directly to a runner installed locally on this machine without ssh —
+useful for delegating between Claude Code and `agy` on the same box (when a local runner shares
+`localRepos`, `fetch` removes only the temporary worktree and keeps the job's branch).
 
 The environment is for a value that differs per project. Set it with `-e NAME=value` on
 `claude mcp add` or `agy mcp add`, or with `env` in `.mcp.json` / `~/.gemini/config/mcp_config.json`:

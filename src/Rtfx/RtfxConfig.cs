@@ -32,7 +32,8 @@ public sealed record RtfxConfig(
     string DefaultModel,
     string? RunnerScripts = null,
     string DefaultAgent = RtfxConfig.DefaultAgentName,
-    IReadOnlyDictionary<string, AgentTarget>? Agents = null)
+    IReadOnlyDictionary<string, AgentTarget>? Agents = null,
+    bool HasDefaultTarget = true)
 {
     public const string DefaultAgentName = "copilot";
     public const string DefaultEffort = "medium";
@@ -68,6 +69,11 @@ public sealed record RtfxConfig(
             return configured;
         }
 
+        if (!HasDefaultTarget && Agents is { Count: > 0 })
+        {
+            throw new InvalidRequestException($"agent '{agent}' is not configured in {FileName} (configured: {string.Join(", ", Agents.Keys)}).");
+        }
+
         return new AgentTarget(
             RemoteHost: RemoteHost,
             RemoteRoot: RemoteRoot,
@@ -75,14 +81,18 @@ public sealed record RtfxConfig(
             RunnerScripts: RunnerScripts);
     }
 
-    /// <summary>The distinct runner endpoints across all known agents, preserving order.</summary>
+    /// <summary>The distinct runner endpoints across configured agents, preserving order.</summary>
     public IReadOnlyList<(AgentTarget Target, IReadOnlyList<string> Agents)> DistinctTargets()
     {
         var order = new List<string>();
         var targets = new Dictionary<string, AgentTarget>(StringComparer.OrdinalIgnoreCase);
         var agentsByTarget = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var agent in KnownAgents)
+        IEnumerable<string> activeAgents = HasDefaultTarget || Agents is not { Count: > 0 }
+            ? KnownAgents
+            : KnownAgents.Where(Agents.ContainsKey);
+
+        foreach (var agent in activeAgents)
         {
             var target = TargetFor(agent);
             if (!targets.ContainsKey(target.TargetKey))
@@ -126,6 +136,10 @@ public sealed record RtfxConfig(
             return fromFile.TryGetValue(key, out var configured) ? configured : defaults[key];
         }
 
+        var hasExplicitDefaultHost = read("RTFX_HOST") is { Length: > 0 } || fromFile.ContainsKey("remoteHost");
+        var hasExplicitDefaultAgent = read("RTFX_DEFAULT_AGENT") is { Length: > 0 } || fromFile.ContainsKey("defaultAgent");
+        var hasDefaultTarget = rawAgents.Count == 0 || hasExplicitDefaultHost;
+
         var remoteHost = Setting("remoteHost");
         var remoteRoot = Setting("remoteRoot").Replace('\\', '/').TrimEnd('/');
         var defaultModel = Setting("defaultModel");
@@ -133,6 +147,16 @@ public sealed record RtfxConfig(
         if (!KnownAgents.Contains(defaultAgent))
         {
             throw new InvalidOperationException($"defaultAgent '{defaultAgent}' is not a known agent. Known: {string.Join(", ", KnownAgents)}.");
+        }
+
+        if (!hasDefaultTarget && !rawAgents.ContainsKey(defaultAgent))
+        {
+            if (hasExplicitDefaultAgent)
+            {
+                throw new InvalidOperationException($"defaultAgent '{defaultAgent}' is not in agents ({string.Join(", ", rawAgents.Keys)}), and no top-level remoteHost is configured.");
+            }
+
+            defaultAgent = KnownAgents.First(rawAgents.ContainsKey);
         }
 
         var runnerScripts = read("RTFX_RUNNER_SCRIPTS") is { Length: > 0 } scripts ? scripts : null;
@@ -158,7 +182,8 @@ public sealed record RtfxConfig(
             DefaultModel: defaultModel,
             RunnerScripts: runnerScripts,
             DefaultAgent: defaultAgent,
-            Agents: agents);
+            Agents: agents,
+            HasDefaultTarget: hasDefaultTarget);
     }
 
     private static (Dictionary<string, string> Scalars, Dictionary<string, Dictionary<string, string>> Agents) ReadFile(string file)

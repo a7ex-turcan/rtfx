@@ -246,8 +246,8 @@ public sealed class McpServerTests : IDisposable
     public async Task Multi_runner_status_and_routing_handle_separate_roots_per_agent()
     {
         using var secondary = new FakeRunner();
-        _runner.Heartbeat(TimeSpan.Zero);
-        secondary.Heartbeat(TimeSpan.Zero);
+        _runner.Heartbeat(TimeSpan.Zero, agents: ["copilot"]);
+        secondary.Heartbeat(TimeSpan.Zero, agents: ["claude", "agy"]);
 
         var config = new RtfxConfig(
             RemoteHost: ".",

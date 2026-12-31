@@ -48,6 +48,14 @@ public sealed partial class RunnerClient
         _byKey = new Dictionary<string, RunnerEndpoint>(StringComparer.OrdinalIgnoreCase) { [target.TargetKey] = endpoint };
     }
 
+    /// <summary>Explicit endpoints constructor (tests): injects custom transports per runner endpoint.</summary>
+    internal RunnerClient(RtfxConfig config, IReadOnlyList<RunnerEndpoint> endpoints)
+    {
+        _config = config;
+        _endpoints = endpoints;
+        _byKey = endpoints.ToDictionary(endpoint => endpoint.Target.TargetKey, StringComparer.OrdinalIgnoreCase);
+    }
+
     public RtfxConfig Config => _config;
 
     public IReadOnlyList<RunnerEndpoint> Endpoints => _endpoints;
@@ -71,18 +79,70 @@ public sealed partial class RunnerClient
     public Task<JsonObject> HealthAsync(CancellationToken cancellationToken) =>
         HealthAsync(DefaultEndpoint, cancellationToken);
 
-    /// <summary>Every distinct runner's heartbeat, tagged with the agents routed to it.</summary>
+    /// <summary>Every distinct runner's heartbeat, tagged with the agents routed to it. Unreachable runners are reported with running: false.</summary>
     public async Task<JsonArray> AllHealthAsync(CancellationToken cancellationToken)
     {
-        var list = new JsonArray();
+        var (runners, _) = await MultiStatusAsync(cancellationToken, includeJobs: false).ConfigureAwait(false);
+        return runners;
+    }
+
+    /// <summary>Single-pass multi-runner overview: checks each runner once and only reads index.json from reachable ones.</summary>
+    public async Task<(JsonArray Runners, JsonArray Jobs)> MultiStatusAsync(CancellationToken cancellationToken, bool includeJobs = true)
+    {
+        var runners = new JsonArray();
+        var merged = new List<(DateTime SortTime, JsonObject Job)>();
         foreach (var endpoint in _endpoints)
         {
-            var health = await HealthAsync(endpoint, cancellationToken).ConfigureAwait(false);
+            JsonObject health;
+            var reachable = true;
+            try
+            {
+                health = await HealthAsync(endpoint, cancellationToken).ConfigureAwait(false);
+            }
+            catch (RunnerException ex)
+            {
+                reachable = false;
+                health = new JsonObject
+                {
+                    ["host"] = endpoint.Target.RemoteHost,
+                    ["root"] = endpoint.Target.RemoteRoot,
+                    ["running"] = false,
+                    ["problem"] = ex.Message,
+                };
+            }
+
             health["routedAgents"] = Json.Array(endpoint.Agents);
-            list.Add((JsonNode)health);
+            runners.Add((JsonNode)health);
+
+            if (!includeJobs || !reachable)
+            {
+                continue;
+            }
+
+            JsonArray jobs;
+            try
+            {
+                jobs = await IndexAsync(endpoint, cancellationToken).ConfigureAwait(false);
+            }
+            catch (RunnerException)
+            {
+                continue;
+            }
+
+            foreach (var job in jobs.OfType<JsonObject>())
+            {
+                if (Json.Text(job["id"]) is { } id)
+                {
+                    RememberJobTarget(id, endpoint);
+                }
+
+                var time = ParseTime(job["startedAt"]) ?? ParseTime(job["queuedAt"]) ?? DateTime.MinValue;
+                merged.Add((time, (JsonObject)job.DeepClone()));
+            }
         }
 
-        return list;
+        var sorted = Json.Array(merged.OrderByDescending(item => item.SortTime).Select(item => (JsonNode?)item.Job));
+        return (runners, sorted);
     }
 
     private async Task<JsonObject> HealthAsync(RunnerEndpoint endpoint, CancellationToken cancellationToken)
@@ -140,6 +200,28 @@ public sealed partial class RunnerClient
         return health;
     }
 
+    private static void AssertAgentSupported(RunnerEndpoint endpoint, JsonObject health, string agent)
+    {
+        if (health["agents"] is JsonArray supported && supported.Count > 0)
+        {
+            var enabled = supported.Select(Json.Text).OfType<string>().ToHashSet(StringComparer.Ordinal);
+            if (!enabled.Contains(agent))
+            {
+                throw new RunnerException($"the runner on {endpoint.Target.RemoteHost} ({endpoint.Target.RemoteRoot}) does not enable agent '{agent}' (enabled: {string.Join(", ", enabled)}).");
+            }
+
+            return;
+        }
+
+        // An older runner writes no 'agents' list in heartbeat.json and ignores 'agent' in job.json,
+        // running everything on Copilot. Refuse non-copilot jobs/models so work never silently runs
+        // on the wrong agent.
+        if (agent != "copilot")
+        {
+            throw new RunnerException($"the runner on {endpoint.Target.RemoteHost} ({endpoint.Target.RemoteRoot}) does not advertise multi-agent support in its heartbeat (only copilot is supported; upgrade the runner to use '{agent}').");
+        }
+    }
+
     // ---------- submitting ----------
 
     /// <summary>Submits jobs, all or none as far as validation goes. Returns one entry per job, in order.</summary>
@@ -166,20 +248,14 @@ public sealed partial class RunnerClient
         {
             var endpoint = group.First().Endpoint;
             var health = await RequireRunnerAsync(endpoint, cancellationToken).ConfigureAwait(false);
-            if (health["agents"] is JsonArray supported && supported.Count > 0)
+            foreach (var item in group)
             {
-                var enabled = supported.Select(Json.Text).OfType<string>().ToHashSet(StringComparer.Ordinal);
-                foreach (var item in group)
-                {
-                    if (!enabled.Contains(item.Request.Agent))
-                    {
-                        throw new RunnerException($"the runner on {endpoint.Target.RemoteHost} ({endpoint.Target.RemoteRoot}) does not enable agent '{item.Request.Agent}' (enabled: {string.Join(", ", enabled)}).");
-                    }
-                }
+                AssertAgentSupported(endpoint, health, item.Request.Agent);
             }
         }
 
         var entries = new JsonObject[requests.Count];
+        var anyQueued = false;
         foreach (var group in grouped)
         {
             var endpoint = group.First().Endpoint;
@@ -192,6 +268,7 @@ public sealed partial class RunnerClient
             try
             {
                 var ids = new List<string>();
+                var pendingEntries = new List<(int Index, JsonObject Entry)>();
                 foreach (var item in group)
                 {
                     var request = item.Request;
@@ -217,24 +294,51 @@ public sealed partial class RunnerClient
                         entry["model"] = request.Model;
                     }
 
-                    entries[item.Index] = entry;
+                    pendingEntries.Add((item.Index, entry));
                 }
 
-                await endpoint.Transport.UploadDirectoriesAsync([.. ids.Select(id => Path.Combine(briefs, id))], "jobs", cancellationToken).ConfigureAwait(false);
                 try
                 {
-                    await endpoint.Transport.UploadDirectoriesAsync([.. ids.Select(id => Path.Combine(statuses, id))], "jobs", cancellationToken).ConfigureAwait(false);
+                    await endpoint.Transport.UploadDirectoriesAsync([.. ids.Select(id => Path.Combine(briefs, id))], "jobs", cancellationToken).ConfigureAwait(false);
+                    try
+                    {
+                        await endpoint.Transport.UploadDirectoriesAsync([.. ids.Select(id => Path.Combine(statuses, id))], "jobs", cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (RunnerException ex)
+                    {
+                        // The folders are there without a status, so the runner will not start them, and it clears such folders after a day.
+                        throw new RunnerException($"the jobs for {endpoint.Target.RemoteHost} ({endpoint.Target.RemoteRoot}) were copied but could not be queued, so none of them will run: {ex.Message}");
+                    }
                 }
-                catch (RunnerException ex)
+                catch (RunnerException ex) when (anyQueued)
                 {
-                    // The folders are there without a status, so the runner will not start them, and it clears such folders after a day.
-                    throw new RunnerException($"the jobs were copied but could not be queued, so none will run: {ex.Message}");
+                    // Earlier runners already queued their jobs; never discard those job_ids.
+                    foreach (var item in group)
+                    {
+                        entries[item.Index] = new JsonObject
+                        {
+                            ["state"] = "not_submitted",
+                            ["repo"] = item.Request.Repo,
+                            ["mode"] = item.Request.Mode,
+                            ["agent"] = item.Request.Agent,
+                            ["error"] = ex.Message,
+                        };
+                    }
+
+                    continue;
+                }
+
+                foreach (var (index, entry) in pendingEntries)
+                {
+                    entries[index] = entry;
                 }
 
                 foreach (var id in ids)
                 {
                     RememberJobTarget(id, endpoint);
                 }
+
+                anyQueued = true;
             }
             finally
             {
@@ -513,7 +617,8 @@ public sealed partial class RunnerClient
             throw new RunnerException($"result.json of job {id} does not describe its bundle properly.");
         }
 
-        var localBranch = branch ?? jobRef["refs/heads/".Length..];
+        var jobBranch = jobRef["refs/heads/".Length..];
+        var localBranch = branch ?? jobBranch;
         if (!JobRef().IsMatch("refs/heads/" + localBranch) || localBranch.Contains("..", StringComparison.Ordinal))
         {
             throw new InvalidRequestException($"branch '{localBranch}' is not a valid branch name.");
@@ -525,6 +630,12 @@ public sealed partial class RunnerClient
             throw new RunnerException($"there is no git checkout of {repo} at {target} to fetch into.");
         }
 
+        // On a same-machine runner whose reposRoot is localRepos, the job's own branch is already in
+        // this checkout. When keeping that same branch name, tell the runner to drop only the
+        // worktree and leave the branch alone.
+        var keepBranch = localBranch == jobBranch && await IsSameCheckoutAsync(endpoint, id, repo, target, cancellationToken).ConfigureAwait(false);
+        var fetchedWhat = keepBranch ? "fetched keep-branch" : "fetched";
+
         var localRef = "refs/heads/" + localBranch;
         var existing = await GitAsync(target, ["rev-parse", "--verify", "--quiet", localRef], cancellationToken).ConfigureAwait(false);
         if (existing.ExitCode == 0)
@@ -535,8 +646,8 @@ public sealed partial class RunnerClient
                     + "Nothing was changed. Pass another name as branch, or delete that branch first.");
             }
 
-            await MarkFetchedAsync(endpoint, id, "fetched", cancellationToken).ConfigureAwait(false);
-            return FetchOutcome(id, target, localBranch, head, baseCommit, result, alreadyThere: true);
+            await MarkFetchedAsync(endpoint, id, fetchedWhat, cancellationToken).ConfigureAwait(false);
+            return FetchOutcome(id, target, localBranch, head, baseCommit, result, alreadyThere: true, keptInPlace: keepBranch);
         }
 
         var file = Path.Combine(JobCache(id), "result.bundle");
@@ -579,11 +690,47 @@ public sealed partial class RunnerClient
             throw new RunnerException($"could not fetch {localBranch} into {target}: {fetch.Message}");
         }
 
-        await MarkFetchedAsync(endpoint, id, "fetched", cancellationToken).ConfigureAwait(false);
-        return FetchOutcome(id, target, localBranch, head, baseCommit, result, alreadyThere: false);
+        await MarkFetchedAsync(endpoint, id, fetchedWhat, cancellationToken).ConfigureAwait(false);
+        return FetchOutcome(id, target, localBranch, head, baseCommit, result, alreadyThere: false, keptInPlace: keepBranch);
     }
 
-    private static JsonObject FetchOutcome(string id, string target, string branch, string head, string baseCommit, JsonObject result, bool alreadyThere) => new()
+    private async Task<bool> IsSameCheckoutAsync(RunnerEndpoint endpoint, string id, string repo, string target, CancellationToken cancellationToken)
+    {
+        if (!endpoint.Target.IsLocal)
+        {
+            return false;
+        }
+
+        var normalizedTarget = NormalizePath(target);
+        var beat = await ReadJsonAsync(endpoint, "heartbeat.json", cancellationToken).ConfigureAwait(false);
+        if (Json.Text(beat?["reposRoot"]) is { Length: > 0 } runnerReposRoot
+            && string.Equals(NormalizePath(Path.Combine(runnerReposRoot, repo)), normalizedTarget, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        // Also check the checkout's worktree list directly: if the runner's wt/<id> belongs to this
+        // checkout, they share the same git repository regardless of heartbeat or symlinks.
+        var worktreePath = NormalizePath(Path.Combine(endpoint.Target.RemoteRoot.Replace('/', Path.DirectorySeparatorChar), "wt", id));
+        var listed = await GitAsync(target, ["worktree", "list", "--porcelain"], cancellationToken).ConfigureAwait(false);
+        if (listed.ExitCode == 0)
+        {
+            foreach (var line in listed.Output.Split('\n'))
+            {
+                if (line.StartsWith("worktree ", StringComparison.Ordinal)
+                    && string.Equals(NormalizePath(line["worktree ".Length..].Trim()), worktreePath, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+
+        static string NormalizePath(string path) => Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+    }
+
+    private static JsonObject FetchOutcome(string id, string target, string branch, string head, string baseCommit, JsonObject result, bool alreadyThere, bool keptInPlace = false) => new()
     {
         ["job_id"] = id,
         ["checkout"] = target,
@@ -592,7 +739,9 @@ public sealed partial class RunnerClient
         ["base"] = baseCommit,
         ["commits"] = (result["commits"] as JsonArray)?.Count ?? 0,
         ["already_there"] = alreadyThere,
-        ["note"] = "The branch was added and nothing was checked out. The runner will now drop the job's worktree.",
+        ["note"] = keptInPlace
+            ? "The branch is already in this checkout. The runner will remove the job's worktree and keep the branch."
+            : "The branch was added and nothing was checked out. The runner will now drop the job's worktree.",
     };
 
     // ---------- ending and clearing ----------
@@ -677,7 +826,8 @@ public sealed partial class RunnerClient
         var stale = models is null || ParseTime(models["fetchedAt"]) is not { } fetched || DateTime.UtcNow - fetched > TimeSpan.FromDays(7);
         if (refresh || stale)
         {
-            await RequireRunnerAsync(endpoint, cancellationToken).ConfigureAwait(false);
+            var health = await RequireRunnerAsync(endpoint, cancellationToken).ConfigureAwait(false);
+            AssertAgentSupported(endpoint, health, resolvedAgent);
             var before = Marker(await ReadJsonAsync(endpoint, statusFile, cancellationToken).ConfigureAwait(false));
             await MarkAsync(endpoint, requestFile, "requested", cancellationToken).ConfigureAwait(false);
             var deadline = DateTime.UtcNow + TimeSpan.FromMinutes(10);
@@ -714,7 +864,12 @@ public sealed partial class RunnerClient
 
     private void RememberJobTarget(string id, RunnerEndpoint endpoint)
     {
-        if (_endpoints.Count <= 1)
+        if (_endpoints.Count <= 1 || !JobRequest.IsValidId(id))
+        {
+            return;
+        }
+
+        if (_jobTargets.TryGetValue(id, out var known) && string.Equals(known, endpoint.Target.TargetKey, StringComparison.OrdinalIgnoreCase))
         {
             return;
         }
@@ -753,6 +908,7 @@ public sealed partial class RunnerClient
             }
         }
 
+        RunnerException? probeError = null;
         foreach (var endpoint in _endpoints)
         {
             try
@@ -764,10 +920,16 @@ public sealed partial class RunnerClient
                     return endpoint;
                 }
             }
-            catch (RunnerException)
+            catch (RunnerException ex)
             {
-                // Try the other configured runners before giving up.
+                // Keep probing healthy runners first; rethrow if no runner has the job.
+                probeError ??= ex;
             }
+        }
+
+        if (probeError is not null)
+        {
+            throw probeError;
         }
 
         return DefaultEndpoint;

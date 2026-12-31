@@ -26,9 +26,7 @@ function Limit([string]$Text, [int]$Length) {
 
 $status = Get-JobStatus $jobDir
 $job = Read-JsonFile (Join-Path $jobDir 'job.json')
-$agent = if ($job -is [Collections.IDictionary] -and $job.agent) { [string]$job.agent }
-         elseif ($status -is [Collections.IDictionary] -and $status.agent) { [string]$status.agent }
-         else { 'copilot' }
+$agent = Resolve-JobAgent $jobDir $job $status
 
 $workerLog = @()
 $logFile = Join-Path $jobDir 'worker.log'

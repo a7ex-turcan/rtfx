@@ -96,11 +96,18 @@ function Start-RtfxJob([string]$JobDir) {
 function Remove-FetchedWork {
   foreach ($dir in Get-ChildItem -LiteralPath $worktreeRoot -Directory) {
     $jobDir = Join-Path $jobsRoot $dir.Name
-    if (-not (Test-Path -LiteralPath (Join-Path $jobDir 'fetched'))) { continue }
+    $fetchedFile = Join-Path $jobDir 'fetched'
+    if (-not (Test-Path -LiteralPath $fetchedFile)) { continue }
     if ($cleanupRetry.ContainsKey($dir.Name) -and [DateTime]::UtcNow -lt $cleanupRetry[$dir.Name]) { continue }
     $status = Get-JobStatus $jobDir
     if (-not $status -or $status.state -notin $RtfxTerminalStates) { continue }
-    if (Remove-JobWork $jobDir $config $worktreeRoot) { $cleanupRetry.Remove($dir.Name); Write-RunnerLog "job $($dir.Name) was fetched; removed its worktree" }
+    $marker = ''
+    try { $marker = Get-Content -LiteralPath $fetchedFile -Raw -ErrorAction SilentlyContinue } catch { }
+    $keepBranch = [bool]($marker -match '\bkeep-branch\b')
+    if (Remove-JobWork $jobDir $config $worktreeRoot -KeepBranch:$keepBranch) {
+      $cleanupRetry.Remove($dir.Name)
+      Write-RunnerLog "job $($dir.Name) was fetched; removed its worktree$(if ($keepBranch) { ' (kept branch)' } else { '' })"
+    }
     else { $cleanupRetry[$dir.Name] = [DateTime]::UtcNow.AddMinutes(5) }
   }
 }
@@ -217,6 +224,7 @@ while ($true) {
 
     Write-JsonFile (Join-Path $Root 'heartbeat.json') ([ordered]@{
       at = Get-UtcStamp; pid = $PID; version = $RtfxVersion; host = $env:COMPUTERNAME
+      reposRoot = [IO.Path]::GetFullPath([string]$config.reposRoot)
       defaultAgent = $config.defaultAgent; agents = @($config.agents)
       running = @($active); queued = $waiting; maxConcurrent = [int]$config.maxConcurrent
     })

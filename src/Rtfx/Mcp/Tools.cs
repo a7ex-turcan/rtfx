@@ -239,13 +239,16 @@ public static class Tools
 
         var submitted = await client.SubmitAsync(requests, cancellationToken).ConfigureAwait(false);
         var ids = submitted.OfType<JsonObject>().Select(entry => Json.Text(entry["job_id"])).OfType<string>().ToList();
+        var notSubmitted = submitted.Count - ids.Count;
         return new JsonObject
         {
             ["submitted"] = ids.Count,
-            ["not_submitted"] = submitted.Count - ids.Count,
+            ["not_submitted"] = notSubmitted,
             ["job_ids"] = Json.Array(ids),
             ["jobs"] = submitted,
-            ["next"] = "Call wait with job_ids, then result for each.",
+            ["next"] = notSubmitted == 0
+                ? "Call wait with job_ids, then result for each."
+                : "Some jobs failed to submit (see entries with state 'not_submitted'). Call wait with job_ids for the ones that were queued, then result for each.",
         };
     }
 
@@ -273,9 +276,9 @@ public static class Tools
             return one;
         }
 
-        var index = await client.AllIndexAsync(cancellationToken).ConfigureAwait(false);
         if (client.Endpoints.Count == 1)
         {
+            var index = await client.IndexAsync(cancellationToken).ConfigureAwait(false);
             return new JsonObject
             {
                 ["runner"] = await client.HealthAsync(cancellationToken).ConfigureAwait(false),
@@ -286,13 +289,14 @@ public static class Tools
             };
         }
 
+        var (runners, allJobs) = await client.MultiStatusAsync(cancellationToken).ConfigureAwait(false);
         return new JsonObject
         {
-            ["runners"] = await client.AllHealthAsync(cancellationToken).ConfigureAwait(false),
+            ["runners"] = runners,
             ["defaultAgent"] = client.Config.DefaultAgent,
-            ["jobs_listed"] = Math.Min(index.Count, 30),
-            ["jobs_known"] = index.Count,
-            ["jobs"] = Json.Array(index.Take(30).Select(job => job?.DeepClone())),
+            ["jobs_listed"] = Math.Min(allJobs.Count, 30),
+            ["jobs_known"] = allJobs.Count,
+            ["jobs"] = Json.Array(allJobs.Take(30).Select(job => job?.DeepClone())),
         };
     }
 

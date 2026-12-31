@@ -239,6 +239,182 @@ public sealed class RunnerClientTests : IDisposable
     }
 
     [Fact]
+    public async Task Older_runner_without_agents_in_heartbeat_refuses_claude_and_agy_jobs_and_models()
+    {
+        _runner.Heartbeat(TimeSpan.Zero);
+
+        var claudeReq = Rtfx.Jobs.JobRequest.Parse(
+            new JsonObject { ["task"] = "do it", ["repo"] = "demo", ["mode"] = "read", ["agent"] = "claude" },
+            _runner.Config);
+        var submitErr = await Assert.ThrowsAsync<RunnerException>(() => _runner.Client.SubmitAsync([claudeReq], None));
+        Assert.Contains("does not advertise multi-agent support", submitErr.Message);
+
+        var modelsErr = await Assert.ThrowsAsync<RunnerException>(() => _runner.Client.ModelsAsync(refresh: true, None, agent: "agy"));
+        Assert.Contains("does not advertise multi-agent support", modelsErr.Message);
+
+        // Copilot still works against an older runner.
+        var submitted = await _runner.Client.SubmitAsync([FakeRunner.Request("demo", "read")], None);
+        Assert.Single(submitted);
+    }
+
+    [Fact]
+    public async Task Fetch_on_same_machine_runner_sharing_localRepos_marks_keep_branch_for_default_branch()
+    {
+        var (checkout, head) = FinishedWriteJob("same1");
+        _runner.Heartbeat(TimeSpan.Zero, agents: ["copilot", "claude", "agy"], reposRoot: _runner.Repos);
+        // Simulate the runner having created rtfx/same1 directly in this checkout.
+        FakeRunner.Git(checkout, "fetch", "--no-tags", "--quiet", _runner.PathOf("jobs/same1/result.bundle"), "refs/heads/rtfx/same1:refs/heads/rtfx/same1");
+
+        var outcome = await _runner.Client.FetchAsync("same1", null, None);
+
+        Assert.True((bool)outcome["already_there"]!);
+        Assert.Contains("keep the branch", (string)outcome["note"]!);
+        Assert.Contains("keep-branch", File.ReadAllText(_runner.PathOf("jobs/same1/fetched")));
+        Assert.Equal(head, FakeRunner.Git(checkout, "rev-parse", "rtfx/same1"));
+    }
+
+    [Fact]
+    public async Task Fetch_on_same_machine_runner_with_custom_branch_does_not_mark_keep_branch()
+    {
+        FinishedWriteJob("same2");
+        _runner.Heartbeat(TimeSpan.Zero, agents: ["copilot", "claude", "agy"], reposRoot: _runner.Repos);
+
+        await _runner.Client.FetchAsync("same2", "my-custom-branch", None);
+
+        Assert.DoesNotContain("keep-branch", File.ReadAllText(_runner.PathOf("jobs/same2/fetched")));
+    }
+
+    [Fact]
+    public async Task Partial_fan_out_failure_returns_already_queued_job_ids()
+    {
+        using var secondary = new FakeRunner();
+        _runner.Heartbeat(TimeSpan.Zero, agents: ["copilot"]);
+        secondary.Heartbeat(TimeSpan.Zero, agents: ["agy"]);
+
+        var primaryTarget = new AgentTarget(".", _runner.Root.Replace('\\', '/'), "test-model");
+        var secondaryTarget = new AgentTarget("bad-host", secondary.Root.Replace('\\', '/'), "gemini-4-neon-high");
+        var config = new RtfxConfig(
+            RemoteHost: ".",
+            RemoteRoot: _runner.Root.Replace('\\', '/'),
+            LocalRepos: _runner.Repos,
+            Cache: _runner.Config.Cache,
+            DefaultModel: "test-model",
+            Agents: new Dictionary<string, AgentTarget> { ["agy"] = secondaryTarget });
+
+        var failingUpload = new FailingTransport(new LocalTransport(secondary.Root, null), failUpload: true);
+        var client = new RunnerClient(config, [
+            new RunnerEndpoint(primaryTarget, new LocalTransport(_runner.Root, null), ["copilot", "claude"]),
+            new RunnerEndpoint(secondaryTarget, failingUpload, ["agy"]),
+        ]);
+
+        var requests = new[]
+        {
+            Rtfx.Jobs.JobRequest.Parse(new JsonObject { ["task"] = "one", ["repo"] = "demo", ["mode"] = "read", ["agent"] = "copilot" }, config),
+            Rtfx.Jobs.JobRequest.Parse(new JsonObject { ["task"] = "two", ["repo"] = "demo", ["mode"] = "read", ["agent"] = "agy" }, config),
+        };
+
+        var submitted = await client.SubmitAsync(requests, None);
+
+        Assert.Equal(2, submitted.Count);
+        Assert.Equal("queued", (string?)submitted[0]!["state"]);
+        Assert.NotNull(submitted[0]!["job_id"]);
+        Assert.Equal("not_submitted", (string?)submitted[1]!["state"]);
+        Assert.Contains("upload boom", (string)submitted[1]!["error"]!);
+    }
+
+    [Fact]
+    public async Task Unreachable_runner_during_job_lookup_throws_instead_of_reporting_missing()
+    {
+        _runner.Heartbeat(TimeSpan.Zero, agents: ["agy"]);
+        _runner.Status("local-job", "done");
+
+        var localTarget = new AgentTarget(".", _runner.Root.Replace('\\', '/'), null);
+        var downTarget = new AgentTarget("offline-box", "C:/rtfx", "test-model");
+        var config = new RtfxConfig(
+            RemoteHost: ".",
+            RemoteRoot: _runner.Root.Replace('\\', '/'),
+            LocalRepos: _runner.Repos,
+            Cache: _runner.Config.Cache,
+            DefaultModel: "test-model",
+            DefaultAgent: "agy",
+            Agents: new Dictionary<string, AgentTarget> { ["copilot"] = downTarget });
+
+        var downTransport = new FailingTransport(null, failAll: true);
+        var client = new RunnerClient(config, [
+            new RunnerEndpoint(localTarget, new LocalTransport(_runner.Root, null), ["claude", "agy"]),
+            new RunnerEndpoint(downTarget, downTransport, ["copilot"]),
+        ]);
+
+        // Job on the healthy local runner is still found.
+        var found = await client.StatusAsync("local-job", None);
+        Assert.Equal("done", (string?)found!["state"]);
+
+        // Job not on the local runner while remote is unreachable throws instead of returning null/unknown.
+        var err = await Assert.ThrowsAsync<RunnerUnreachableException>(() => client.StatusAsync("remote-job", None));
+        Assert.Contains("offline-box", err.Message);
+    }
+
+    [Fact]
+    public async Task Multi_status_reports_unreachable_runner_without_failing_healthy_runners_or_retrying_twice()
+    {
+        _runner.Heartbeat(TimeSpan.Zero, agents: ["agy"]);
+        _runner.Write("index.json", new JsonObject
+        {
+            ["jobs"] = new JsonArray(
+                new JsonObject { ["id"] = "valid-1", ["state"] = "done" },
+                new JsonObject { ["id"] = "../../escape", ["state"] = "done" }),
+        });
+
+        var localTarget = new AgentTarget(".", _runner.Root.Replace('\\', '/'), null);
+        var downTarget = new AgentTarget("offline-box", "C:/rtfx", "test-model");
+        var config = new RtfxConfig(
+            RemoteHost: ".",
+            RemoteRoot: _runner.Root.Replace('\\', '/'),
+            LocalRepos: _runner.Repos,
+            Cache: _runner.Config.Cache,
+            DefaultModel: "test-model",
+            DefaultAgent: "agy",
+            Agents: new Dictionary<string, AgentTarget> { ["copilot"] = downTarget });
+
+        var downTransport = new FailingTransport(null, failAll: true);
+        var client = new RunnerClient(config, [
+            new RunnerEndpoint(localTarget, new LocalTransport(_runner.Root, null), ["claude", "agy"]),
+            new RunnerEndpoint(downTarget, downTransport, ["copilot"]),
+        ]);
+
+        var (runners, jobs) = await client.MultiStatusAsync(None);
+
+        Assert.Equal(2, runners.Count);
+        Assert.True((bool)runners[0]!["running"]!);
+        Assert.False((bool)runners[1]!["running"]!);
+        Assert.Contains("offline-box", (string)runners[1]!["problem"]!);
+        Assert.Equal(1, downTransport.DownloadCalls); // checked heartbeat once, skipped index.json
+        Assert.Equal(2, jobs.Count);
+        Assert.True(File.Exists(Path.Combine(_runner.Config.Cache, "jobs", "valid-1", "target.txt")));
+        Assert.False(File.Exists(Path.Combine(_runner.Config.Cache, "escape", "target.txt")));
+    }
+
+    private sealed class FailingTransport(IRunnerTransport? inner, bool failAll = false, bool failUpload = false) : IRunnerTransport
+    {
+        public int DownloadCalls { get; private set; }
+
+        public Task UploadFileAsync(string localPath, string relative, CancellationToken cancellationToken) =>
+            failAll || failUpload ? throw new RunnerException("upload boom") : inner!.UploadFileAsync(localPath, relative, cancellationToken);
+
+        public Task UploadDirectoriesAsync(IReadOnlyList<string> localDirectories, string relativeParent, CancellationToken cancellationToken) =>
+            failAll || failUpload ? throw new RunnerException("upload boom") : inner!.UploadDirectoriesAsync(localDirectories, relativeParent, cancellationToken);
+
+        public Task<bool> DownloadAsync(string relative, string localPath, CancellationToken cancellationToken)
+        {
+            DownloadCalls++;
+            return failAll ? throw new RunnerUnreachableException("cannot reach offline-box") : inner!.DownloadAsync(relative, localPath, cancellationToken);
+        }
+
+        public Task<string> RunScriptAsync(string script, IReadOnlyList<string> arguments, CancellationToken cancellationToken) =>
+            failAll ? throw new RunnerUnreachableException("cannot reach offline-box") : inner!.RunScriptAsync(script, arguments, cancellationToken);
+    }
+
+    [Fact]
     public async Task Asking_for_the_result_of_a_running_job_says_it_is_running()
     {
         _runner.Status("busy", "running");

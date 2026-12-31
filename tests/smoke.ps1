@@ -456,10 +456,16 @@ try {
     # --- claude and agy jobs via MCP server
     $claudeJob = Mcp 'delegate' @{ task = 'FAKE:write'; repo = 'demo'; agent = 'claude'; ticket = 'CLD-1'; max_budget_usd = 5; wait_seconds = 60 }
     Check 'mcp: claude write job finishes with commits, cost and bundle' ($claudeJob.code -eq 0 -and $claudeJob.json.state -eq 'done' -and $claudeJob.json.agent -eq 'claude' -and $claudeJob.json.result.costUsd -eq 0.0425 -and @($claudeJob.json.result.commits).Count -eq 2) $claudeJob.text
+    Check 'mcp: claude write job runs in dontAsk mode (not bypassPermissions)' ($claudeJob.json.result.report -like '*PERM_MODE: dontAsk*') $claudeJob.json.result.report
     $claudeLogs = Mcp 'logs' @{ job_id = $claudeJob.json.job_id; tail = 5 }
     Check 'mcp: claude logs returns messages and commands' ($claudeLogs.code -eq 0 -and $claudeLogs.json.agent -eq 'claude' -and @($claudeLogs.json.commands).Count -ge 1 -and @($claudeLogs.json.commands)[0].ok -eq $true) $claudeLogs.text
     $claudePatch = Mcp 'diff' @{ job_id = $claudeJob.json.job_id; path = 'added-by-claude.txt' }
     Check 'mcp: claude diff returns the file patch' ($claudePatch.code -eq 0 -and $claudePatch.text -like '*+added by fake claude*') $claudePatch.text
+    # Same-machine fetch with the default branch name (rtfx/<id>): worktree must be removed, branch must stay!
+    $claudeId = $claudeJob.json.job_id
+    $claudeFetched = Mcp 'fetch' @{ job_id = $claudeId }
+    Check 'mcp: same-machine fetch with default branch removes worktree and keeps the branch' ($claudeFetched.code -eq 0 -and (Wait-Until { -not (Test-Path -LiteralPath (Join-Path $root "wt\$claudeId")) } 30) -and ((git -C $demo rev-parse "rtfx/$claudeId" 2>$null) -eq $claudeJob.json.result.headCommit)) $claudeFetched.text
+    git -C $demo branch -D "rtfx/$claudeId" *> $null
 
     $agyJob = Mcp 'delegate' @{ task = 'FAKE:write'; repo = 'demo'; agent = 'agy'; ticket = 'AGY-1'; model = 'gemini-4-neon-high'; wait_seconds = 60 }
     Check 'mcp: agy write job finishes with commits, tokens and bundle' ($agyJob.code -eq 0 -and $agyJob.json.state -eq 'done' -and $agyJob.json.agent -eq 'agy' -and $agyJob.json.result.tokens.thinking -eq 40 -and @($agyJob.json.result.commits).Count -eq 2) $agyJob.text
@@ -488,7 +494,18 @@ try {
     [void](Wait-State $id @('done', 'failed', 'cancelled', 'timeout'))
   }
   $ca = Result 'claude-args'
-  Check 'claude: runs in safe-mode with strict MCP, dontAsk, allowedTools and disallowedTools' ($ca.state -eq 'done' -and $ca.finalMessage -like '*--safe-mode*' -and $ca.finalMessage -like '*--strict-mcp-config*' -and $ca.finalMessage -like '*--permission-mode | dontAsk*' -and $ca.finalMessage -like '*Bash(cargo test)*' -and $ca.finalMessage -like '*PowerShell(git push *)*') $ca.finalMessage
+  Check 'claude: runs in safe-mode + restricted with strict MCP, dontAsk, allowedTools and disallowedTools' ($ca.state -eq 'done' -and $ca.finalMessage -like '*--safe-mode*' -and $ca.finalMessage -like '*--restricted*' -and $ca.finalMessage -like '*--strict-mcp-config*' -and $ca.finalMessage -like '*--permission-mode | dontAsk*' -and $ca.finalMessage -like '*--tools | Bash,PowerShell,Read,Glob,Grep*' -and $ca.finalMessage -like '*Bash(cargo test)*' -and $ca.finalMessage -like '*PowerShell(git push *)*') $ca.finalMessage
+  # Verify Complete-Job resolves defaultAgent from runner config when job.json omits agent.
+  $defRoot = Join-Path $work 'default-claude-root'
+  $defJob = Join-Path $defRoot 'jobs\no-agent-field'
+  New-Item -ItemType Directory -Force $defJob | Out-Null
+  Set-Content -LiteralPath (Join-Path $defRoot 'config.json') -Value '{ "defaultAgent": "claude" }'
+  Set-Content -LiteralPath (Join-Path $defJob 'job.json') -Value '{ "id": "no-agent-field", "repo": "demo", "mode": "read" }'
+  Set-Content -LiteralPath (Join-Path $defJob 'status.json') -Value '{ "state": "running", "agent": "claude", "startedAt": "2026-12-31T00:00:00Z" }'
+  Set-Content -LiteralPath (Join-Path $defJob 'claude.jsonl') -Value '{"type":"result","subtype":"success","is_error":false,"result":"claude fallback ok","total_cost_usd":0.01}'
+  & $pwsh -NoProfile -Command ". '$runnerDir\lib.ps1'; Complete-Job '$defJob' 'done' `$null `$null"
+  $defRes = Read-Json (Join-Path $defJob 'result.json')
+  Check 'Complete-Job resolves non-copilot defaultAgent when job.json omits agent' ($defRes.agent -eq 'claude' -and $defRes.finalMessage -eq 'claude fallback ok' -and $defRes.costUsd -eq 0.01 -and $null -eq $defRes.creditCap) ($defRes | ConvertTo-Json -Compress)
   Check 'claude: an MCP server that connects anyway is reported' (($ca.warnings -join ' ') -like '*sneaky*') ($ca.warnings -join ' ')
   $cb = Result 'claude-budget'
   Check 'claude: hitting max_budget_usd adds a warning' ($cb.state -eq 'done' -and ($cb.warnings -join ' ') -like '*maxBudgetUsd cap of 2.5*') ($cb.warnings -join ' ')

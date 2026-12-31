@@ -187,18 +187,22 @@ Rules:
       $denyBase = if ($null -ne $config.claudeDenyTools) { @($config.claudeDenyTools) } else { ConvertTo-ClaudeToolRules @($config.denyTools) }
       $claudeDeny = @('WebFetch', 'WebSearch', 'EnterWorktree', 'ExitWorktree', 'CronCreate', 'RemoteTrigger') + $denyBase
       $claudeArgs = @(
-        '--safe-mode', '--strict-mcp-config', '--disable-slash-commands', '--no-session-persistence',
+        '--safe-mode', '--restricted', '--strict-mcp-config', '--disable-slash-commands', '--no-session-persistence',
         '-p', $prompt,
         '--output-format', 'stream-json', '--verbose',
-        '--effort', $job.effort
+        '--effort', $job.effort,
+        '--permission-mode', 'dontAsk'
       )
       if ($job.model) { $claudeArgs += @('--model', $job.model) }
       if ($null -ne $job.maxBudgetUsd) { $claudeArgs += @('--max-budget-usd', ([double]$job.maxBudgetUsd).ToString([Globalization.CultureInfo]::InvariantCulture)) }
       if ($write) {
-        $claudeArgs += @('--permission-mode', 'bypassPermissions', '--allow-dangerously-skip-permissions')
+        # --restricted ignores user/project/local settings and confines file tools (Read/Edit/Write/Glob/Grep)
+        # to the worktree; --tools explicitly restores the shells and editing tools without WebFetch/WebSearch.
+        $claudeArgs += @('--tools', 'Bash,PowerShell,Read,Edit,Write,Glob,Grep,NotebookEdit')
+        $claudeArgs += @('--allowedTools', 'Read', 'Edit', 'Write', 'Glob', 'Grep', 'NotebookEdit', 'Bash', 'PowerShell')
       }
       else {
-        $claudeArgs += @('--permission-mode', 'dontAsk')
+        $claudeArgs += @('--tools', 'Bash,PowerShell,Read,Glob,Grep')
         $claudeAllow = @('Read', 'Glob', 'Grep') + @(ConvertTo-ClaudeToolRules (@($config.readAllowTools) + @($job.allowTools)))
         if ($claudeAllow.Count -gt 0) { $claudeArgs += @('--allowedTools') + $claudeAllow }
         $claudeDeny = @('Edit', 'Write', 'NotebookEdit') + $claudeDeny

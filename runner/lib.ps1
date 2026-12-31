@@ -577,13 +577,25 @@ function Get-McpServerNames([string]$Worktree) {
   return @($names)
 }
 
+# Resolves a job's agent when job.json omits it: job.json -> status.json -> runner config's defaultAgent -> copilot.
+function Resolve-JobAgent([string]$JobDir, $Job, $Status) {
+  if ($Job -is [Collections.IDictionary] -and $Job.agent) { return [string]$Job.agent }
+  if ($Status -is [Collections.IDictionary] -and $Status.agent) { return [string]$Status.agent }
+  try {
+    $rootDir = Split-Path (Split-Path $JobDir -Parent) -Parent
+    $cfg = Read-JsonFile (Join-Path $rootDir 'config.json')
+    if ($cfg -is [Collections.IDictionary] -and $cfg.defaultAgent) { return [string]$cfg.defaultAgent }
+  } catch { }
+  return 'copilot'
+}
+
 # One line of the job index the runner keeps for clients: what "status" needs, without opening each job.
 function Get-JobSummary([string]$JobDir, $Status) {
   $job = Read-JsonFile (Join-Path $JobDir 'job.json')
   if ($job -isnot [Collections.IDictionary]) { $job = @{} }
   return [ordered]@{
     id = Split-Path $JobDir -Leaf; state = $Status.state; repo = $job.repo; mode = $(if ($job.mode) { $job.mode } else { 'write' })
-    agent = $(if ($job.agent) { [string]$job.agent } elseif ($Status.agent) { [string]$Status.agent } else { 'copilot' })
+    agent = (Resolve-JobAgent $JobDir $job $Status)
     model = $job.model; ticket = $job.ticket; queuedAt = $Status.queuedAt; startedAt = $Status.startedAt
     finishedAt = $Status.finishedAt; credits = $Status.credits; costUsd = $Status.costUsd; nearCreditCap = [bool]$Status.nearCreditCap; error = $Status.error
   }
@@ -772,7 +784,7 @@ function Complete-Job([string]$JobDir, [string]$State, [string]$ErrorText, [hash
   $status = Get-JobStatus $JobDir
   $job = Read-JsonFile (Join-Path $JobDir 'job.json')
   if ($job -isnot [Collections.IDictionary]) { $job = @{} }
-  $agent = if ($job.agent) { [string]$job.agent } else { 'copilot' }
+  $agent = Resolve-JobAgent $JobDir $job $status
   $outcome = Get-JobOutcome $JobDir $agent
   $finished = Get-UtcStamp
   $started = if ($status) { $status.startedAt } else { $null }
@@ -976,16 +988,20 @@ function Remove-EmptyJobWork([hashtable]$Job, [hashtable]$Work, [string]$Worktre
   return $true
 }
 
-# Removes a finished job's worktree, and the branch the job made for itself: once the bundle has
-# been fetched (or has aged out) the branch is only clutter in the checkout.
-function Remove-JobWork([string]$JobDir, [hashtable]$Config, [string]$WorktreeRoot) {
+# Removes a finished job's worktree, and (unless -KeepBranch is set) the branch the job made for
+# itself: once the bundle has been fetched (or has aged out) the branch is only clutter in the
+# worker's checkout. On a same-machine runner sharing localRepos, fetch marks keep-branch so the
+# branch stays in the checkout while its temporary worktree is removed.
+function Remove-JobWork([string]$JobDir, [hashtable]$Config, [string]$WorktreeRoot, [switch]$KeepBranch) {
   $worktree = Join-Path $WorktreeRoot (Split-Path $JobDir -Leaf)
   $repoDir = $null
   try { $repoDir = (Read-Job $JobDir $Config).repoDir } catch { }
   if (-not (Remove-JobWorktree $repoDir $worktree $WorktreeRoot)) { return $false }
-  $result = Read-JsonFile (Join-Path $JobDir 'result.json')
-  if ($repoDir -and $result -is [Collections.IDictionary] -and $result.branchCreated -and $result.branch) {
-    [void](Invoke-Git @('-C', $repoDir, 'branch', '-D', [string]$result.branch) 60)
+  if (-not $KeepBranch) {
+    $result = Read-JsonFile (Join-Path $JobDir 'result.json')
+    if ($repoDir -and $result -is [Collections.IDictionary] -and $result.branchCreated -and $result.branch) {
+      [void](Invoke-Git @('-C', $repoDir, 'branch', '-D', [string]$result.branch) 60)
+    }
   }
   return $true
 }

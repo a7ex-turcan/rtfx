@@ -126,4 +126,26 @@ public sealed class RtfxConfigTests : IDisposable
 
         Assert.Equal("claude", config.DefaultAgent);
     }
+
+    [Fact]
+    public void Agents_without_top_level_remoteHost_only_configures_those_agents()
+    {
+        var file = File("""
+            {
+              "agents": {
+                "claude": { "remoteHost": ".", "remoteRoot": "C:/rtfx-local" },
+                "agy": { "remoteHost": ".", "remoteRoot": "C:/rtfx-local" }
+              }
+            }
+            """);
+
+        var config = RtfxConfig.FromEnvironment(Environment(), file);
+
+        Assert.Equal("claude", config.DefaultAgent);
+        var targets = config.DistinctTargets();
+        Assert.Single(targets);
+        Assert.Equal(".", targets[0].Target.RemoteHost);
+        Assert.Equal(["claude", "agy"], targets[0].Agents);
+        Assert.Throws<InvalidRequestException>(() => config.TargetFor("copilot"));
+    }
 }
